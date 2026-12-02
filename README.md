@@ -48,6 +48,31 @@ clone 下来就能直接读 `knowledge-base/`（它是交付物，进 git）。
 `stats` / `verify` / `update` 需要 `data/`（原始页面、记录、SQLite 账本，不进 git）：
 要么按下面「首次全量抓取」跑一遍，要么把旧机器的 `data/` 目录整个拷过来。
 
+### Windows
+
+`bin/tmfkb` 是 bash 脚本，Windows 上要用 `bin\tmfkb.cmd`（功能一样，只是换了解释器）。
+**双击 `bin/tmfkb` 只会弹出"选择用什么应用打开"**——它不是 App。
+
+```bat
+:: PowerShell 或 cmd 里执行（不要把仓库放在路径很深的目录，Windows 有 260 字符路径限制）
+cd C:\tmf-kb
+python -m venv .venv
+.venv\Scripts\python -m pip install -r requirements.txt
+bin\tmfkb.cmd doctor
+bin\tmfkb.cmd update
+```
+
+注意几点：
+
+- 装 Python 时勾上 **Add python.exe to PATH**（3.9+，推荐 3.11）。
+- PowerShell 默认禁止运行 `activate.ps1`，所以上面直接用 `.venv\Scripts\python`，不需要激活。
+- `.command` 文件是 macOS 专用的，Windows 上不要双击。
+- 想最贴近 macOS 的体验，可以在 **WSL2（Ubuntu）** 里 clone 并照 macOS 的步骤走，
+  命令与本文完全一致；代价是 WSL 里访问 Windows 盘（`/mnt/c`）较慢，
+  建议把仓库放在 WSL 自己的家目录。
+- Windows 的换行/编码已处理：记录里的路径统一存 POSIX 分隔符，
+  控制台用 UTF-8（`bin\tmfkb.cmd` 会 `chcp 65001`）。
+
 `bin/tmfkb` 是免安装启动器：它会自动找项目根、挂好 `PYTHONPATH`，从任何目录执行都可以。
 想用系统 Python 时也可以 `TMFKB_PYTHON=/usr/bin/python3 ./bin/tmfkb doctor`。
 
