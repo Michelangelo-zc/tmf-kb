@@ -66,6 +66,10 @@ clone 下来就能直接读 `knowledge-base/`（它是交付物，进 git）。
 | `./bin/tmfkb update --dry-run` | 预演，只报告会变什么，不写文件 |
 | `./bin/tmfkb update --full` | 全量刷新详情页（季度跑一次，约 3 小时） |
 | `./bin/tmfkb verify` | 核对记录 / Markdown / 账本 / 索引四方一致 |
+
+> 不想记命令：仓库根目录有 `doctor.command`（双击做环境自检）和
+> `update.command`（双击做每周更新），macOS 会用「终端」执行。
+> 注意 `bin/tmfkb` 是命令行脚本，**双击它只会弹出"选择应用"**，不是这样用的。
 | `./bin/tmfkb stats` | 语料体检：规模、状态分布、条文与引用解析率 |
 
 ## 四、首次全量抓取
