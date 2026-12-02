@@ -18,14 +18,9 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Any, Iterable
+from typing import Any, Iterable, Mapping
 
-from .extract.fields import (
-    BasisRef,
-    ChangeRef,
-    chinese_to_int,
-)
-from .extract.text import collapse
+from .extract.fields import BasisRef, ChangeRef
 
 # 关系类型
 SAME_DOC = "same_doc"
@@ -51,12 +46,6 @@ CONFIDENCE = {
     AMENDS: 0.9,
 }
 
-# 条款引用：《增值税法》第二十二条 / 本条例第五条
-RE_CLAUSE_REF = re.compile(
-    r"《?(?P<law>[\u4e00-\u9fa5]{2,30}?(?:法|条例|办法|规定|细则|规则))》?"
-    r"\s*第\s*(?P<no>[一二三四五六七八九十百零〇\d]+)\s*条"
-)
-
 _STRIP = re.compile(r"[\s《》〈〉\"'“”‘’·,，.。、:：;；()（）]")
 
 
@@ -66,9 +55,25 @@ class ResolutionIndex:
 
     by_doc_no: dict[str, str] = field(default_factory=dict)
     by_title: dict[str, str] = field(default_factory=dict)
+    #: 简称（已归一化）→ 全称
+    aliases: dict[str, str] = field(default_factory=dict)
+    #: doc_key → 切出的条文数，用来校验「第 99 条」是不是抄错了
+    article_counts: dict[str, int] = field(default_factory=dict)
+    #: doc_key → 题名，回填给人看的字段
+    titles: dict[str, str] = field(default_factory=dict)
+
+    def title_of(self, doc_key: str) -> str:
+        return self.titles.get(doc_key, "")
 
     def resolve(self, name: str | None) -> tuple[str | None, str]:
-        """返回 (doc_key, 匹配方式)。匹配方式用于给不同的置信度。"""
+        """返回 (doc_key, 匹配方式)。匹配方式用于给不同的置信度。
+
+        顺序有讲究，越靠前越可信：
+          exact     正题名/文号完全一致
+          alias     简称表命中（征管法 → 中华人民共和国税收征收管理法）
+          prefix    去掉「中华人民共和国」前缀后一致
+          contains  唯一包含匹配（低置信度）
+        """
         if not name:
             return None, "none"
         key = normalize_name(name)
@@ -79,10 +84,28 @@ class ResolutionIndex:
         if exact:
             return exact, "exact"
 
+        expanded = self.aliases.get(key)
+        if expanded:
+            target = normalize_name(expanded)
+            hit = self.by_title.get(target) or self.by_doc_no.get(target)
+            if hit:
+                return hit, "alias"
+
+        # 去「中华人民共和国」前缀再比一次。两个方向都要试：
+        # 引用里写「税收征收管理法」，库里的题名是「中华人民共和国税收征收管理法」。
+        stripped = key.removeprefix("中华人民共和国")
+        for title_key, doc_key in self.by_title.items():
+            if title_key.removeprefix("中华人民共和国") == stripped:
+                return doc_key, "prefix"
+
         found = self._containment(key)
         if found:
             return found, "contains"
         return None, "none"
+
+    def article_count(self, doc_key: str) -> int | None:
+        """目标文档切出了多少条；None = 不清楚（没有切分结果）。"""
+        return self.article_counts.get(doc_key)
 
     def _containment(self, key: str) -> str | None:
         """唯一包含匹配：引用常是标题的简写（少个「关于发布…的公告」前缀）。
@@ -109,18 +132,46 @@ def normalize_name(name: str) -> str:
     return _STRIP.sub("", name or "")
 
 
-def build_index(records: Iterable[dict[str, Any]]) -> ResolutionIndex:
+def build_index(
+    records: Iterable[dict[str, Any]],
+    *,
+    aliases: "Mapping[str, str] | None" = None,
+) -> ResolutionIndex:
+    """建全库解析索引。
+
+    同名文档（同一部法在多个网站各挂一次）只保留第一条：解析只需要
+    一个锚点，多选一没有意义；真要合并，另有 same_doc 边负责。
+    """
     by_doc_no: dict[str, str] = {}
     by_title: dict[str, str] = {}
+    titles: dict[str, str] = {}
+    article_counts: dict[str, int] = {}
     for record in records:
         doc_key = record.get("doc_key")
         if not doc_key:
             continue
+        titles[doc_key] = record.get("title") or ""
         if record.get("doc_no_norm"):
             by_doc_no.setdefault(normalize_name(record["doc_no_norm"]), doc_key)
         if record.get("title"):
             by_title.setdefault(normalize_name(record["title"]), doc_key)
-    return ResolutionIndex(by_doc_no=by_doc_no, by_title=by_title)
+        count = record.get("article_count")
+        if isinstance(count, int) and count > 0:
+            article_counts[doc_key] = count
+
+    normalized_aliases: dict[str, str] = {}
+    for short, full in (aliases or {}).items():
+        short_key = normalize_name(short)
+        if short_key:
+            normalized_aliases[short_key] = full
+
+    return ResolutionIndex(
+        by_doc_no=by_doc_no,
+        by_title=by_title,
+        aliases=normalized_aliases,
+        article_counts=article_counts,
+        titles=titles,
+    )
 
 
 def build_relations(
@@ -153,6 +204,12 @@ def build_relations(
         confidence = CONFIDENCE[rel_type]
         if how == "contains":
             confidence = round(confidence * CONTAIN_PENALTY, 3)
+        methods = {
+            "exact": "rule",
+            "alias": "rule_alias",
+            "prefix": "rule_prefix",
+            "contains": "rule_title_contains",
+        }
         relations.append(
             {
                 "type": rel_type,
@@ -160,7 +217,7 @@ def build_relations(
                 "to_title": target_title,
                 "evidence": evidence[:200],
                 "confidence": confidence,
-                "method": "rule" if how == "exact" else "rule_title_contains",
+                "method": methods.get(how, "rule"),
             }
         )
 
@@ -223,43 +280,3 @@ def build_same_doc_edges(records: Iterable[dict[str, Any]]) -> dict[str, list[di
                 }
             )
     return edges
-
-
-def extract_clause_refs(text: str, *, limit: int = 50) -> list[dict[str, Any]]:
-    """抽显式条款引用：《X》第 N 条。
-
-    只记录「谁引用了哪个法的第几条」，**不做对齐**。
-    真正把「公告某条」对到「税法某条」需要人工确认（开发文档 §9.3），
-    这里先把锚点攒出来。
-    """
-    if not text:
-        return []
-
-    found: list[dict[str, Any]] = []
-    seen: set[tuple[str, int]] = set()
-
-    for match in RE_CLAUSE_REF.finditer(text):
-        law = collapse(match.group("law"))
-        article = chinese_to_int(match.group("no"))
-        if not law or article is None:
-            continue
-        if law in ("本条例", "本办法", "本规定", "本法", "本细则"):
-            continue  # 自引用，不算跨文档关系
-        key = (law, article)
-        if key in seen:
-            continue
-        seen.add(key)
-
-        start = max(0, match.start() - 40)
-        evidence = collapse(text[start : match.end() + 20])
-        found.append(
-            {
-                "law": law,
-                "article_no": article,
-                "evidence": evidence[:160],
-            }
-        )
-        if len(found) >= limit:
-            break
-
-    return found

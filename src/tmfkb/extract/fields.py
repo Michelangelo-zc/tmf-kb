@@ -147,14 +147,14 @@ def extract_fields(
     *,
     title: str = "",
     doc_no: str | None = None,
-    max_keywords: int = 10,
+    max_keywords: int = 0,
 ) -> ExtractedFields:
     """把正文抽成结构化字段。纯函数。"""
     text = clean_text(body)
     flat = collapse(text)
 
     return ExtractedFields(
-        keywords=extract_keywords(flat, limit=max_keywords),
+        keywords=[],  # 本期不做分词（需求明确：暂不做 RAG/分词）
         summary=extract_summary(text),
         doc_type=detect_doc_type(doc_no, title),
         effective_date=extract_effective_date(flat),
@@ -165,25 +165,6 @@ def extract_fields(
 
 
 # ── 关键词 ───────────────────────────────────────────────────
-
-
-def extract_keywords(text: str, *, limit: int = 10) -> list[str]:
-    """jieba TF-IDF。词表自带 IDF，不需要训练语料。"""
-    if not text:
-        return []
-    import jieba.analyse
-
-    words = jieba.analyse.extract_tags(text, topK=limit * 2, withWeight=False)
-    result: list[str] = []
-    for word in words:
-        word = word.strip()
-        if len(word) < 2 or word.isdigit():
-            continue
-        if word not in result:
-            result.append(word)
-        if len(result) >= limit:
-            break
-    return result
 
 
 # ── 摘要 ─────────────────────────────────────────────────────

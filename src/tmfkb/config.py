@@ -28,19 +28,17 @@ from .paths import Paths, find_project_root, resolve_config_dir, resolve_project
 
 # ── 适配器白名单 ──────────────────────────────────────────────
 # 新增一个源，必须先在适配器里实现同名抓取器，然后才能出现在这里。
-KNOWN_ADAPTERS = ("fgk_json", "sh_was", "safe_html")
+KNOWN_ADAPTERS = ("fgk_json", "safe_html")
 
 # 每个适配器额外必填的“源级字段”
 ADAPTER_REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
     "fgk_json": ("api_url",),
-    "sh_was": ("list_url", "api_url"),
     "safe_html": ("list_url",),
 }
 
 # 每个适配器额外必填的 params 键
 ADAPTER_REQUIRED_PARAMS: dict[str, tuple[str, ...]] = {
     "fgk_json": ("siteCode", "column", "orderBy", "indexCode"),
-    "sh_was": ("channelid",),
     "safe_html": (),
 }
 
@@ -64,6 +62,27 @@ SOURCE_KEY_RE = re.compile(r"^[a-z][a-z0-9_]{1,15}$")
 
 # 礼貌抓取的硬下限：0.5 QPS 对应 2.0 秒
 MIN_INTERVAL_FLOOR = 2.0
+
+# 简称表文件名（和 sources.yaml 同目录）
+ALIAS_FILE = "aliases.yaml"
+
+# 抽引用时明显不是法规名的词，直接丢弃。这些词后面常跟「第 N 条」，
+# 只靠正则会把「按照本办法第三条规定」错连到某一部《办法》上。
+DEFAULT_IGNORE = (
+    "办法",
+    "规定",
+    "细则",
+    "规则",
+    "实施条例",
+    "本条",
+    "本法",
+    "本条例",
+    "本办法",
+    "本规定",
+    "本细则",
+    "有关规定",
+    "上述规定",
+)
 
 _MISSING = object()
 
@@ -302,12 +321,32 @@ class SourceConfig:
 
 
 @dataclass(frozen=True)
+class Aliases:
+    """法规简称表。
+
+    公文的写法是「《征管法》第三十二条」，正文里不会出现全称。
+    没有这张表，条款引用里一大半只能挂在「未解析」里。
+    """
+
+    map: Mapping[str, str] = field(default_factory=dict)
+    ignore: frozenset[str] = frozenset(DEFAULT_IGNORE)
+
+    @classmethod
+    def empty(cls) -> "Aliases":
+        return cls(map={}, ignore=frozenset(DEFAULT_IGNORE))
+
+    def expand(self, name: str) -> str | None:
+        return self.map.get(name)
+
+
+@dataclass(frozen=True)
 class AppConfig:
     """全部配置的只读快照。"""
 
     paths: Paths
     http: HttpConfig
     sources: tuple[SourceConfig, ...] = field(default_factory=tuple)
+    aliases: Aliases = field(default_factory=Aliases.empty)
 
     def enabled_sources(self) -> tuple[SourceConfig, ...]:
         return tuple(s for s in self.sources if s.enabled)
@@ -321,6 +360,34 @@ class AppConfig:
 
 
 # ── 各段解析 ─────────────────────────────────────────────────
+
+
+def _load_aliases(path: Path, display: str) -> Aliases:
+    """读简称表。文件不存在时用内置忽略词，不让整个程序起不来。"""
+    if not path.is_file():
+        return Aliases.empty()
+
+    node = _Node(load_yaml(path, display=display), display)
+    unknown = sorted(set(node.data) - {"version", "aliases", "ignore"})
+    if unknown:
+        node.fail(
+            f"出现未知字段 {', '.join(unknown)}（允许：version、aliases、ignore）"
+        )
+
+    raw = node.mapping("aliases", required=False) or {}
+    mapping: dict[str, str] = {}
+    for short, full in raw.items():
+        if not isinstance(short, str) or not short.strip():
+            node.fail(f"aliases 的键必须是非空字符串，发现 {short!r}")
+        if not isinstance(full, str) or not full.strip():
+            node.fail(f"aliases.{short} 必须是非空字符串，发现 {full!r}")
+        mapping[short.strip()] = full.strip()
+
+    extra = node.sequence("ignore", required=False) or []
+    ignore = {str(item).strip() for item in extra if str(item).strip()}
+    ignore.update(DEFAULT_IGNORE)
+
+    return Aliases(map=mapping, ignore=frozenset(ignore))
 
 
 def _load_http(node: _Node) -> HttpConfig:
@@ -540,9 +607,16 @@ def load_app_config(
         else data_dir / "tmfkb.sqlite3"
     )
 
+    # 交付目录：要提交到 git 的知识库，默认 <root>/knowledge-base
+    kb_dir_value = paths_node.string("kb_dir", required=False) or "knowledge-base"
+    kb_dir = resolve_project_path(root_path, kb_dir_value)
+
     http_node = app_node.child("http")
     assert http_node is not None
     http_cfg = _load_http(http_node)
+
+    alias_path = cfg_dir / ALIAS_FILE
+    aliases = _load_aliases(alias_path, display(alias_path))
 
     sources = _load_sources(cfg_dir / "sources.yaml", display(cfg_dir / "sources.yaml"))
 
@@ -551,6 +625,7 @@ def load_app_config(
         config_dir=cfg_dir,
         data_dir=data_dir,
         db_path=db_path,
+        kb_dir=kb_dir,
     )
 
-    return AppConfig(paths=paths, http=http_cfg, sources=sources)
+    return AppConfig(paths=paths, http=http_cfg, sources=sources, aliases=aliases)

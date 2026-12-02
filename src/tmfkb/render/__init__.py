@@ -4,6 +4,6 @@
 上层（抓取、解析、规则）不需要知道交付物是什么格式。
 """
 
-from .markdown import build_filename, render_markdown, render_source
+from .markdown import build_filename, relative_md_path, render_all, render_markdown
 
-__all__ = ["build_filename", "render_markdown", "render_source"]
+__all__ = ["build_filename", "relative_md_path", "render_all", "render_markdown"]

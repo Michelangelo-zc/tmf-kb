@@ -1,11 +1,14 @@
-"""把记录与原始页面导入 SQLite 索引。
+"""把记录投影进 SQLite 账本。
 
-流程：读 JSONL 记录 → 重新解析原始页面拿正文 → 存 document 表
-→ 切词存 document_fts → 记下内容指纹。
+这张表不是检索索引（本期不做分词、不做 RAG），它解决三个问题：
 
-为什么要「内容指纹」：重复跑 index 时，正文没变的文档直接跳过，
-既不重写 FTS 索引，也不刷新时间戳。20 篇看不出差别，
-两万篇时这就是「每次全量重建 3 分钟」和「增量几秒钟」的区别。
+1. **下次更新跳过什么** —— 每行带 content_sha256、detail_sha256、
+   last_seen_at、missing_count，增量判断只看它。
+2. **跨文件查询** —— 关系边、条文引用边、状态分布，SQL 比翻 JSONL 快。
+3. **审计** —— change_log 记下每次新增/更新/消失/状态变化。
+
+库是**派生数据**：删掉重跑 `tmfkb index --rebuild` 就能从 records 与
+Markdown 恢复，所以它不进 git。
 """
 
 from __future__ import annotations
@@ -16,42 +19,28 @@ import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TextIO
+from typing import Any, TextIO
 
-from .adapters import build_adapter
 from .config import AppConfig
 from .db import connect, ensure_schema, init_schema, set_meta
 from .errors import TmfkbError
-from .extract.structure import blocks_to_text
 from .store import RecordStore, utc_now_iso
-from .tokenize import segment_joined
 
-#: 每写这么多条提交一次，避免一次超大事务把库锁太久
 COMMIT_EVERY = 200
 
 
 @dataclass
 class IndexStats:
-    source_key: str
+    source_key: str = ""
     records: int = 0
     indexed: int = 0
     unchanged: int = 0
-    skipped: int = 0
+    removed: int = 0
     failed: int = 0
     total_docs: int = 0
     elapsed_s: float = 0.0
     db_path: Path | None = None
     failures: list[tuple[str, str]] = field(default_factory=list)
-
-
-def available_sources(config: AppConfig) -> list[str]:
-    """哪些数据源的记录文件存在（按名字排序，保证输出稳定）。"""
-    found = [
-        path.stem
-        for path in sorted(config.paths.records_dir.glob("*.jsonl"))
-        if path.stat().st_size > 0
-    ]
-    return found
 
 
 def index_all(
@@ -61,17 +50,10 @@ def index_all(
     rebuild: bool = False,
     out: TextIO | None = None,
 ) -> list[IndexStats]:
-    """把多个数据源索引进同一个库。
-
-    rebuild=True 会删表重建，这时**必须重新索引全部数据源**——
-    表都删了，只补一个源会让其余源从库里消失。
-    """
     stream = out or sys.stdout
-    keys = list(sources) if sources else available_sources(config)
+    keys = sources or _available_sources(config)
     if not keys:
-        raise TmfkbError(
-            "还没有任何记录。先跑：tmfkb crawl --source <key>"
-        )
+        raise TmfkbError("还没有任何记录。先跑：tmfkb crawl --source <key>")
 
     conn = connect(config.paths.db_path)
     try:
@@ -79,12 +61,10 @@ def index_all(
             init_schema(conn, rebuild=True)
         else:
             ensure_schema(conn)
-
         stats = [
-            _index_one(conn, config, key, rebuild=rebuild, out=stream, first=(i == 0))
-            for i, key in enumerate(keys)
+            _index_one(conn, config, key, rebuild=rebuild, out=stream)
+            for key in keys
         ]
-
         set_meta(conn, "last_indexed_at", utc_now_iso())
         conn.commit()
     finally:
@@ -93,7 +73,8 @@ def index_all(
     total = sum(item.indexed for item in stats)
     print(file=stream)
     print(
-        f"合计：入库 {total} · 失败 {sum(item.failed for item in stats)} · "
+        f"合计：入库 {total} · 清理失效 {sum(item.removed for item in stats)} · "
+        f"失败 {sum(item.failed for item in stats)} · "
         f"库中 {stats[-1].total_docs if stats else 0} 篇",
         file=stream,
     )
@@ -107,14 +88,15 @@ def index_source(
     rebuild: bool = False,
     out: TextIO | None = None,
 ) -> IndexStats:
-    """单个数据源。rebuild 时会顺带重建其它源，否则它们会从库里消失。"""
-    stats = index_all(
-        config,
-        sources=None if rebuild else [source_key],
-        rebuild=rebuild,
-        out=out,
-    )
-    return stats[-1]
+    if rebuild:
+        # 表都删了，只补一个源会让其他源从库里消失，所以全量重建，
+        # 但返回值仍然要报告调用方关心的那个源。
+        results = index_all(config, rebuild=True, out=out)
+        for item in results:
+            if item.source_key == source_key:
+                return item
+        return results[-1]
+    return index_all(config, sources=[source_key], out=out)[-1]
 
 
 def _index_one(
@@ -124,178 +106,180 @@ def _index_one(
     *,
     rebuild: bool,
     out: TextIO,
-    first: bool,
 ) -> IndexStats:
     stream = out
-
-    source = config.source(source_key)
-    record_store = RecordStore(config.paths.records_dir / f"{source_key}.jsonl")
-    records = record_store.load()
+    path = config.paths.records_dir / f"{source_key}.jsonl"
+    records = RecordStore(path).load() if path.is_file() else {}
     if not records:
-        raise TmfkbError(
-            f"{source_key} 还没有记录。先跑：tmfkb crawl --source {source_key}"
-        )
+        raise TmfkbError(f"{source_key} 还没有记录。先跑：tmfkb crawl --source {source_key}")
 
-    adapter = build_adapter(source)  # 只解析，不联网
     stats = IndexStats(
         source_key=source_key, records=len(records), db_path=config.paths.db_path
     )
     started = time.monotonic()
-    existing = {
-        row["doc_key"]: row["indexed_sha"]
-        for row in conn.execute("SELECT doc_key, indexed_sha FROM document")
-    }
+    source_name = config.source(source_key).name
+    print(f"{source_name}（{source_key}）· 记录 {len(records)} 条", file=stream)
 
-    print(
-        f"{source.name}（{source.adapter}）· 记录 {len(records)} 条"
-        f"{' · 重建' if rebuild else ''}",
-        file=stream,
-    )
+    existing = {
+        row["doc_key"]: row["content_sha256"]
+        for row in conn.execute(
+            "SELECT doc_key, content_sha256 FROM document WHERE source_key = ?",
+            (source_key,),
+        )
+    }
 
     since_commit = 0
     for index, doc_key in enumerate(sorted(records), start=1):
         record = records[doc_key]
-        raw_path = _resolve(config, record.get("raw_path"))
-        if raw_path is None or not raw_path.is_file():
-            stats.skipped += 1
-            _progress(stream, index, len(records), f"{doc_key} 跳过（缺原始页面）")
-            continue
-
-        fingerprint = record.get("content_sha256") or ""
-        if not rebuild and existing.get(doc_key) == fingerprint:
-            # 正文没变，但 MD 可能刚生成过，路径要同步
-            _sync_md_path(conn, doc_key, record.get("md_path"))
+        if not rebuild and existing.get(doc_key) == record.get("content_sha256"):
+            conn.execute(
+                "UPDATE document SET md_path = ?, last_seen_at = ? WHERE doc_key = ?",
+                (record.get("md_path"), utc_now_iso(), doc_key),
+            )
             stats.unchanged += 1
-            _progress(stream, index, len(records), f"{doc_key} 未变化")
             continue
-
         try:
-            html = raw_path.read_text(encoding="utf-8")
-            body = blocks_to_text(adapter.body_blocks(html))
-            _write_document(conn, record, body, config)
+            _write_document(conn, record)
         except Exception as exc:  # noqa: BLE001 —— 单篇失败不该中断整批
             stats.failed += 1
             stats.failures.append((doc_key, f"{type(exc).__name__}: {exc}"))
-            _progress(stream, index, len(records), f"{doc_key} 失败：{exc}")
             continue
-
         stats.indexed += 1
         since_commit += 1
         if since_commit >= COMMIT_EVERY:
             conn.commit()
             since_commit = 0
-        _progress(stream, index, len(records), f"{doc_key} 已索引")
+
+    stale = set(existing) - set(records)
+    for doc_key in stale:
+        conn.execute("DELETE FROM document WHERE doc_key = ?", (doc_key,))
+        conn.execute("DELETE FROM attachment WHERE doc_key = ?", (doc_key,))
+        conn.execute("DELETE FROM relation WHERE from_key = ?", (doc_key,))
+        # 指向它的边也要清掉，否则库里会留下悬空引用
+        conn.execute("DELETE FROM relation WHERE to_key = ?", (doc_key,))
+        conn.execute("DELETE FROM clause_ref WHERE from_key = ?", (doc_key,))
+        conn.execute("DELETE FROM clause_ref WHERE to_key = ?", (doc_key,))
+        stats.removed += 1
 
     conn.commit()
     set_meta(conn, "last_source", source_key)
     stats.total_docs = conn.execute("SELECT COUNT(*) FROM document").fetchone()[0]
     stats.elapsed_s = time.monotonic() - started
 
-    print(file=stream)
     print(
         f"完成：入库 {stats.indexed} · 未变 {stats.unchanged} · "
-        f"跳过 {stats.skipped} · 失败 {stats.failed} · "
-        f"用时 {stats.elapsed_s:.1f}s",
+        f"清理 {stats.removed} · 失败 {stats.failed} · 用时 {stats.elapsed_s:.1f}s",
         file=stream,
     )
-    print(
-        f"库中现有 {stats.total_docs} 篇 → "
-        f"{_relative(stats.db_path, config.paths.root)}",
-        file=stream,
-    )
-    for doc_key, reason in stats.failures:
-        print(f"  失败明细：{doc_key} — {reason}", file=stream)
-
     return stats
 
 
-def _sync_md_path(conn: sqlite3.Connection, doc_key: str, md_path: str | None) -> None:
-    if not md_path:
-        return
-    conn.execute(
-        "UPDATE document SET md_path = ? WHERE doc_key = ? AND md_path IS NOT ?",
-        (md_path, doc_key, md_path),
-    )
-
-
-# ── 写入 ─────────────────────────────────────────────────────
-
-
-def _write_document(
-    conn: sqlite3.Connection, record: dict, body: str, config: AppConfig
-) -> None:
+def _write_document(conn: sqlite3.Connection, record: dict[str, Any]) -> None:
     doc_key = record["doc_key"]
-    title = record.get("title") or ""
     issue_date = record.get("issue_date")
+    now = utc_now_iso()
 
     conn.execute(
         """
         INSERT INTO document (
-            doc_key, doc_id, source_key, url, title, doc_no, doc_no_norm,
-            issue_date, year, category, index_no, effect_status, doc_type,
-            effective_date, keywords, summary, quality, review, orgs, body,
-            body_chars, content_sha256, fetched_at, md_path, raw_path, warnings,
-            indexed_at, indexed_sha
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            doc_key, doc_id, source_key, url, title, list_title, doc_no,
+            doc_no_norm, issue_date, year, level, level_basis, category,
+            index_no, doc_type, status, status_basis, status_as_of,
+            effective_date, expire_date, repealed_by, amended_by, changes,
+            tax_types, keywords, summary, article_count, orgs, body_chars,
+            content_sha256, detail_sha256, raw_path, detail_path, md_path,
+            fetched_at, detail_fetched_at, warnings, quality, review, gone,
+            missing_count, first_seen_at, last_seen_at, last_changed_at,
+            indexed_at
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT(doc_key) DO UPDATE SET
             title = excluded.title,
+            list_title = excluded.list_title,
             doc_no = excluded.doc_no,
             doc_no_norm = excluded.doc_no_norm,
             issue_date = excluded.issue_date,
             year = excluded.year,
+            level = excluded.level,
+            level_basis = excluded.level_basis,
             category = excluded.category,
-            index_no = excluded.index_no,
-            effect_status = excluded.effect_status,
             doc_type = excluded.doc_type,
+            status = excluded.status,
+            status_basis = excluded.status_basis,
+            status_as_of = excluded.status_as_of,
             effective_date = excluded.effective_date,
+            expire_date = excluded.expire_date,
+            repealed_by = excluded.repealed_by,
+            amended_by = excluded.amended_by,
+            changes = excluded.changes,
+            tax_types = excluded.tax_types,
             keywords = excluded.keywords,
             summary = excluded.summary,
-            quality = excluded.quality,
-            review = excluded.review,
+            article_count = excluded.article_count,
             orgs = excluded.orgs,
-            body = excluded.body,
             body_chars = excluded.body_chars,
             content_sha256 = excluded.content_sha256,
-            fetched_at = excluded.fetched_at,
+            detail_sha256 = excluded.detail_sha256,
+            detail_path = excluded.detail_path,
             md_path = excluded.md_path,
-            raw_path = excluded.raw_path,
+            detail_fetched_at = excluded.detail_fetched_at,
             warnings = excluded.warnings,
-            indexed_at = excluded.indexed_at,
-            indexed_sha = excluded.indexed_sha
+            quality = excluded.quality,
+            review = excluded.review,
+            gone = excluded.gone,
+            missing_count = excluded.missing_count,
+            last_seen_at = excluded.last_seen_at,
+            last_changed_at = excluded.last_changed_at,
+            indexed_at = excluded.indexed_at
         """,
         (
             doc_key,
             record.get("doc_id", ""),
             record.get("source", ""),
             record.get("url", ""),
-            title,
+            record.get("title") or "",
+            record.get("list_title"),
             record.get("doc_no"),
             record.get("doc_no_norm"),
             issue_date,
             (issue_date or "")[:4] or None,
+            record.get("level"),
+            record.get("level_basis"),
             record.get("category"),
             record.get("index_no"),
-            record.get("status"),
             record.get("doc_type"),
+            record.get("status"),
+            record.get("status_basis"),
+            record.get("status_as_of"),
             record.get("effective_date"),
-            json.dumps(record.get("keywords") or [], ensure_ascii=False),
+            record.get("expire_date"),
+            record.get("repealed_by"),
+            _json(record.get("amended_by")),
+            _json(record.get("changes")),
+            _json(record.get("tax_types")),
+            _json(record.get("keywords")),
             record.get("summary") or "",
+            record.get("article_count") or 0,
+            _json(record.get("orgs")),
+            record.get("body_chars") or 0,
+            record.get("content_sha256"),
+            record.get("detail_sha256"),
+            record.get("raw_path"),
+            record.get("detail_path"),
+            record.get("md_path"),
+            record.get("fetched_at"),
+            record.get("detail_fetched_at"),
+            _json(record.get("warnings")),
             (record.get("quality") or {}).get("score"),
             1 if record.get("review") else 0,
-            json.dumps(record.get("orgs") or [], ensure_ascii=False),
-            body,
-            len(body),
-            record.get("content_sha256"),
-            record.get("fetched_at"),
-            record.get("md_path"),
-            record.get("raw_path"),
-            json.dumps(record.get("warnings") or [], ensure_ascii=False),
-            utc_now_iso(),
-            record.get("content_sha256") or "",
+            1 if record.get("gone") else 0,
+            0,
+            now,
+            now,
+            record.get("analyzed_at") or now,
+            now,
         ),
     )
 
-    # 附件整体替换：先删后插，避免旧附件残留
     conn.execute("DELETE FROM attachment WHERE doc_key = ?", (doc_key,))
     for item in record.get("attachments") or []:
         conn.execute(
@@ -303,7 +287,6 @@ def _write_document(
             (doc_key, item.get("name"), item.get("url"), item.get("ext")),
         )
 
-    # 关系与条款引用：整体替换，避免规则改动后旧边残留
     conn.execute("DELETE FROM relation WHERE from_key = ?", (doc_key,))
     for rel in record.get("relations") or []:
         conn.execute(
@@ -320,47 +303,32 @@ def _write_document(
             ),
         )
 
-    conn.execute("DELETE FROM clause_ref WHERE doc_key = ?", (doc_key,))
+    conn.execute("DELETE FROM clause_ref WHERE from_key = ?", (doc_key,))
     for ref in record.get("clause_refs") or []:
         conn.execute(
-            "INSERT INTO clause_ref(doc_key, law, article_no, evidence) "
-            "VALUES (?,?,?,?)",
+            "INSERT INTO clause_ref"
+            "(from_key, from_article, to_title_raw, to_key, to_article, kind, quote, resolved) "
+            "VALUES (?,?,?,?,?,?,?,?)",
             (
                 doc_key,
-                ref.get("law"),
-                ref.get("article_no"),
-                ref.get("evidence"),
+                ref.get("from_article"),
+                ref.get("to_title_raw") or "",
+                ref.get("to_key"),
+                ref.get("to_article"),
+                ref.get("kind"),
+                ref.get("quote"),
+                1 if ref.get("resolved") else 0,
             ),
         )
 
-    # 全文索引：分词后写入
-    conn.execute("DELETE FROM document_fts WHERE doc_key = ?", (doc_key,))
-    conn.execute(
-        "INSERT INTO document_fts(doc_key, title_seg, body_seg) VALUES (?,?,?)",
-        (doc_key, segment_joined(title), segment_joined(body)),
-    )
+
+def _json(value: Any) -> str:
+    return json.dumps(value or [], ensure_ascii=False)
 
 
-# ── 小工具 ───────────────────────────────────────────────────
-
-
-def _progress(stream: TextIO, index: int, total: int, message: str) -> None:
-    """条目少时逐条打印，条目多时每 100 条打一次，避免刷屏。"""
-    if total <= 50 or index % 100 == 0 or index == total:
-        print(f"[{index:>4}/{total}] {message}", file=stream)
-
-
-def _resolve(config: AppConfig, value: str | None) -> Path | None:
-    if not value:
-        return None
-    path = Path(value)
-    return path if path.is_absolute() else config.paths.root / path
-
-
-def _relative(path: Path | None, root: Path) -> str:
-    if path is None:
-        return "-"
-    try:
-        return str(path.relative_to(root))
-    except ValueError:
-        return str(path)
+def _available_sources(config: AppConfig) -> list[str]:
+    return [
+        path.stem
+        for path in sorted(config.paths.records_dir.glob("*.jsonl"))
+        if path.stat().st_size > 0
+    ]

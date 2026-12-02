@@ -17,12 +17,10 @@ from ..store import RawStore
 from .base import Adapter
 from .fgk import FgkJsonAdapter
 from .safe import SafeHtmlAdapter
-from .sh_was import ShWasAdapter
 
 ADAPTERS: dict[str, Type[Adapter]] = {
     FgkJsonAdapter.key: FgkJsonAdapter,
     SafeHtmlAdapter.key: SafeHtmlAdapter,
-    ShWasAdapter.key: ShWasAdapter,
 }
 
 

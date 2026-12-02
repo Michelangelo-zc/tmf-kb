@@ -1,18 +1,17 @@
-"""SQLite 库结构与连接。
+"""SQLite 库结构与连接（schema v2）。
 
-第 4 步只建三张表，够撑起「索引 + 检索」：
+这个库不是检索库，是一本**抓取账本 + 关系图**：
 
-  document        规范文档表，一行一篇，正文原文也存（用于摘要展示）
-  attachment      附件，一对多
-  document_fts    FTS5 全文索引，存的是 jieba 切好的词串
+  document     一行一篇：来源、URL、文号、状态、指纹、MD 路径、是否还在
+  attachment   附件，一对多
+  relation     文档级关系（落实依据/引用/废止/修改）
+  clause_ref   条文级引用（本文第 N 条 → 他文第 M 条），双向索引的唯一来源
+  change_log   每次跑出来的变更流水（新增/更新/消失/状态变化）
+  run          每次跑批的摘要，用来回答「上周那轮跑了什么」
 
-开发文档 §5 里还规划了 document_source / relation / clause_alignment /
-change_event 等表，那些等第 8、9 步再上——现在建了也没数据填，
-反而要在改设计时反复迁移。
-
-设计选择：document 与 document_fts 是两张独立的表（不是 external content）。
-理由是我们索引的文本（分词后的 body_seg）和展示的文本（原文 body）本来就不一样，
-external content 反而要额外维护触发器，得不偿失。
+刻意**不存正文**：正文在 knowledge-base/*.md 和 data/raw/ 里，一份就够。
+v1 把正文塞进 document 并建 FTS5，库涨到 155 MB；现在只留元数据，
+同样 5000+ 篇不到 20 MB，也不需要 jieba 分词——本期不做检索。
 """
 
 from __future__ import annotations
@@ -23,7 +22,7 @@ from pathlib import Path
 from .errors import TmfkbError
 
 #: 当前 schema 版本，写在 PRAGMA user_version 里
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 _DDL = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -37,34 +36,52 @@ CREATE TABLE IF NOT EXISTS document (
     source_key     TEXT NOT NULL,
     url            TEXT NOT NULL,
     title          TEXT NOT NULL,
+    list_title     TEXT,
     doc_no         TEXT,
     doc_no_norm    TEXT,
     issue_date     TEXT,
     year           TEXT,
-    category       TEXT,
+    level          TEXT,           -- 效力层级：法律/行政法规/部门规章/规范性文件…
+    level_basis    TEXT,           -- 官方标注 / 规则推定
+    category       TEXT,           -- 站点自己的分类
     index_no       TEXT,
-    effect_status  TEXT,          -- 效力状态：全文有效 / 尚未生效 / 全文失效
-    doc_type       TEXT,          -- 文种：公告 / 通知 / 令 / 办法 …
-    effective_date TEXT,          -- 生效日期（从正文抽）
-    keywords       TEXT,          -- JSON 数组，jieba TF-IDF
-    summary        TEXT,          -- 抽取式摘要
-    quality        REAL,          -- 质量分 0~1
-    review         INTEGER DEFAULT 0,  -- 是否进复核队列
-    orgs           TEXT,          -- JSON 数组
-    body           TEXT NOT NULL DEFAULT '',   -- 原文（未分词）
+    doc_type       TEXT,           -- 文种：公告/通知/令/办法…
+    status         TEXT,           -- 现行有效/已废止/部分失效/尚未生效/未知
+    status_basis   TEXT,           -- 官方标注/依据废止文件推定/未发现废止文件推定
+    status_as_of   TEXT,           -- 状态基准日
+    effective_date TEXT,
+    expire_date    TEXT,
+    repealed_by    TEXT,           -- 废止它的文件 doc_key
+    amended_by     TEXT,           -- JSON 数组
+    changes        TEXT,           -- JSON 数组：变更沿革
+    tax_types      TEXT,           -- JSON 数组
+    keywords       TEXT,           -- JSON 数组
+    summary        TEXT,
+    article_count  INTEGER DEFAULT 0,
+    orgs           TEXT,           -- JSON 数组
     body_chars     INTEGER DEFAULT 0,
     content_sha256 TEXT,
-    fetched_at     TEXT,
-    md_path        TEXT,
+    detail_sha256  TEXT,
     raw_path       TEXT,
-    warnings       TEXT,          -- JSON 数组
-    indexed_at     TEXT NOT NULL,
-    indexed_sha    TEXT NOT NULL  -- 入库时的内容指纹，用来判断要不要重建索引
+    detail_path    TEXT,
+    md_path        TEXT,
+    fetched_at     TEXT,
+    detail_fetched_at TEXT,
+    warnings       TEXT,           -- JSON 数组
+    quality        REAL,
+    review         INTEGER DEFAULT 0,
+    gone           INTEGER DEFAULT 0,
+    missing_count  INTEGER DEFAULT 0,
+    first_seen_at  TEXT,
+    last_seen_at   TEXT,
+    last_changed_at TEXT,
+    indexed_at     TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_document_source ON document(source_key);
 CREATE INDEX IF NOT EXISTS idx_document_year ON document(year);
 CREATE INDEX IF NOT EXISTS idx_document_docno ON document(doc_no_norm);
+CREATE INDEX IF NOT EXISTS idx_document_status ON document(status);
 
 CREATE TABLE IF NOT EXISTS attachment (
     id      INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -92,29 +109,51 @@ CREATE INDEX IF NOT EXISTS idx_relation_to ON relation(to_key);
 CREATE INDEX IF NOT EXISTS idx_relation_type ON relation(type);
 
 CREATE TABLE IF NOT EXISTS clause_ref (
-    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    doc_key    TEXT NOT NULL,
-    law        TEXT NOT NULL,
-    article_no INTEGER,
-    evidence   TEXT
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    from_key     TEXT NOT NULL,
+    from_article INTEGER,           -- 出处条文序号，NULL = 文档级引用
+    to_title_raw TEXT NOT NULL,     -- 原文里写的名字，未归一化
+    to_key       TEXT,              -- 解析到的目标文档，NULL = 未解析
+    to_article   INTEGER,
+    kind         TEXT,              -- 引用/释义/依据
+    quote        TEXT,
+    resolved     INTEGER DEFAULT 0
 );
 
-CREATE INDEX IF NOT EXISTS idx_clause_doc ON clause_ref(doc_key);
-CREATE INDEX IF NOT EXISTS idx_clause_law ON clause_ref(law);
+CREATE INDEX IF NOT EXISTS idx_clause_from ON clause_ref(from_key);
+CREATE INDEX IF NOT EXISTS idx_clause_to ON clause_ref(to_key);
 
-CREATE VIRTUAL TABLE IF NOT EXISTS document_fts USING fts5(
-    doc_key UNINDEXED,
-    title_seg,
-    body_seg,
-    tokenize = 'unicode61'
+CREATE TABLE IF NOT EXISTS change_log (
+    id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    at      TEXT NOT NULL,
+    run_id  INTEGER,
+    doc_key TEXT,
+    event   TEXT NOT NULL,          -- add/update/gone/status
+    detail  TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_change_doc ON change_log(doc_key);
+CREATE INDEX IF NOT EXISTS idx_change_run ON change_log(run_id);
+
+CREATE TABLE IF NOT EXISTS run (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at  TEXT NOT NULL,
+    finished_at TEXT,
+    source      TEXT,
+    new_count   INTEGER DEFAULT 0,
+    changed     INTEGER DEFAULT 0,
+    gone        INTEGER DEFAULT 0,
+    failed      INTEGER DEFAULT 0,
+    note        TEXT
 );
 """
 
 _DROP_ORDER = (
-    "document_fts",
     "attachment",
     "clause_ref",
     "relation",
+    "change_log",
+    "run",
     "document",
     "meta",
 )
@@ -130,7 +169,7 @@ def connect(db_path: Path) -> sqlite3.Connection:
 
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA journal_mode = WAL")  # 边写边读，以后做增量更新不锁库
+    conn.execute("PRAGMA journal_mode = WAL")  # 边写边读，增量更新时不锁库
     return conn
 
 

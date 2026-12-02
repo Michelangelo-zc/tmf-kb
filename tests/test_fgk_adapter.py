@@ -1,7 +1,10 @@
 """总局政策法规库适配器测试。
 
-夹具是从接口真抓的一段响应（tests/fixtures/fgk/list_p1.json，2 条）。
-这个源的特点：列表接口已经带全文与附件，不需要详情页。
+列表夹具是从接口真抓的一段响应（tests/fixtures/fgk/list_p1.json，2 条），
+详情页用内联的最小 HTML（结构照抄真实页面），两者都不联网。
+
+v2 起这个源分两级抓：列表 JSON 只给元数据，正文会被截断；完整正文、
+官方效力状态与注释都在详情页（p.arc_date > span.xg / div.arc_cont / div.zs）。
 """
 
 from __future__ import annotations
@@ -15,6 +18,8 @@ from tmfkb.adapters.fgk import (
     blocks_from_item,
     clean_title,
     content_paragraphs,
+    detail_blocks,
+    parse_detail_page,
     parse_item,
     to_item,
 )
@@ -25,6 +30,27 @@ FIXTURES = Path(__file__).parent / "fixtures" / "fgk"
 def load_items() -> list[dict]:
     data = json.loads((FIXTURES / "list_p1.json").read_text(encoding="utf-8"))
     return data["searchResultAll"]["searchTotal"]
+
+
+#: 详情页最小 HTML：三块结构照抄总局真实页面，用来测解析而不联网。
+DETAIL_HTML = """\
+<!DOCTYPE html>
+<html><body>
+  <div class="article">
+    <p class="arc_date">
+      <span class="xg">部分失效</span>
+      <span class="date">成文日期：2026-08-27</span>
+    </p>
+    <div class="zs"><p class="tl" style="display: none;">注释</p>
+      <div class="zscont">根据《国家税务总局关于修改部分税收规范性文件的公告》，第二条自2026年1月1日起失效。</div>
+    </div>
+    <div class="arc_cont">
+      <p>第一条 为了明确非应税交易等增值税有关事项，制定本公告。</p>
+      <p>第二条 本公告自2026年1月1日起施行。</p>
+    </div>
+  </div>
+</body></html>
+"""
 
 
 # ── 条目 ────────────────────────────────────────────────────
@@ -38,7 +64,7 @@ def test_to_item_upgrades_to_https():
 
 
 def test_to_item_keeps_payload_for_later():
-    """payload 带着全文，后面 load_document 直接用它，不必再抓详情页。"""
+    """payload 带着列表里的元数据，load_document 直接用它，不必再抓列表；详情页另抓。"""
     raw = load_items()[0]
     item = to_item(raw, page=1)
     assert item.payload is raw
@@ -92,6 +118,66 @@ def test_parse_item_missing_content_warns():
     doc = parse_item({"title": "空文档"}, fallback_url="")
     assert "正文为空" in doc.warnings
     assert "未找到文号" in doc.warnings
+
+
+# ── 详情页 ──────────────────────────────────────────────────
+
+
+def test_parse_detail_page_extracts_status_and_notes():
+    page = parse_detail_page(DETAIL_HTML)
+    assert page.status == "部分失效"
+    assert page.notes == (
+        "根据《国家税务总局关于修改部分税收规范性文件的公告》，"
+        "第二条自2026年1月1日起失效。"
+    )
+    assert page.warnings == ()
+
+
+def test_parse_detail_page_returns_body_blocks():
+    page = parse_detail_page(DETAIL_HTML)
+    texts = [block.text for block in page.body_blocks]
+    assert len(texts) == 2
+    assert texts[0].startswith("第一条")
+    assert "自2026年1月1日起施行" in texts[1]
+
+
+def test_detail_blocks_matches_parse_detail_page():
+    assert detail_blocks(DETAIL_HTML) == parse_detail_page(DETAIL_HTML).body_blocks
+
+
+def test_parse_detail_page_falls_back_to_article_container():
+    """老页面没有 div.arc_cont 时取 div.article 兜底，但要留警告。"""
+    html = (
+        '<html><body><p class="arc_date"><span class="xg">全文有效</span></p>'
+        "<div class=\"article\"><p>兜底正文</p></div></body></html>"
+    )
+    page = parse_detail_page(html)
+    assert page.status == "全文有效"
+    assert [block.text for block in page.body_blocks] == ["兜底正文"]
+    assert any("div.article" in warning for warning in page.warnings)
+
+
+def test_parse_detail_page_status_fallback_is_header_only():
+    """兜底只看页头：正文里出现「全文废止」不能把本篇标成已废止。"""
+    header_only = (
+        '<html><body><p class="arc_date">全文废止</p>'
+        '<div class="arc_cont"><p>正文</p></div></body></html>'
+    )
+    assert parse_detail_page(header_only).status == "全文废止"
+
+    body_only = (
+        '<html><body>'
+        '<div class="arc_cont"><p>《旧办法》全文废止，现予公布。</p></div>'
+        "</body></html>"
+    )
+    assert parse_detail_page(body_only).status is None
+
+
+def test_parse_detail_page_empty_html_warns():
+    page = parse_detail_page("<html><body>空白</body></html>")
+    assert page.status is None
+    assert page.body_blocks == []
+    assert "详情页未解析出正文" in page.warnings
 
 
 # ── 正文 ────────────────────────────────────────────────────

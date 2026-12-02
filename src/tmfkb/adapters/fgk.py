@@ -15,10 +15,16 @@
     content     正文纯文本，段落之间用全角空格缩进分隔
     appendix    附件数组（名称、类型、URL）
 
-所以这个源**不抓详情页**：一条 JSON 就是一份完整档案。
-5000 篇文件省掉 5000 次请求，按 0.5 QPS 算是省下 2.7 小时。
+所以这个源分两级抓：
 
-已知限制（2026-11 实测）：每页固定 10 条，pageSize 参数无效；
+    列表 JSON（一次 10 条）→ 元数据账本：标题、文号、日期、label、附件
+    详情页 HTML（一篇一次）→ 正文、官方效力状态、官方注释
+
+代价是 4928 次详情请求（0.5 QPS 约 2.7 小时），一次性付清；
+之后每周只抓新增的几十篇。为什么必须付：列表里的 content 会被截断
+（实测 81 篇恰好停在 500 字，法律类占 54 篇），而且列表不提供状态。
+
+已知限制（2026-12 实测）：每页固定 10 条，pageSize 参数无效；
 pageNum 最大 493，之后返回空，4975 条里约 47 条翻不到。
 """
 
@@ -40,7 +46,7 @@ from ..extract.structure import (
     document_blocks,
 )
 from ..extract.text import clean_text, collapse
-from .base import Adapter, Attachment, ListItem, ParsedDoc
+from .base import Adapter, Attachment, DetailPage, ListItem, ParsedDoc
 
 # 正文用「两个以上全角空格」分段
 _PARAGRAPH_SPLIT = re.compile(r"[\u3000]{2,}")
@@ -91,6 +97,18 @@ class FgkJsonAdapter(Adapter):
 
     def body_blocks(self, raw: str) -> list[Block]:
         return blocks_from_item(json.loads(raw))
+
+    # ── 详情页：正文 + 官方状态 + 官方注释 ────────────────
+    def wants_detail(self) -> bool:
+        return True
+
+    def detail_blocks(self, raw: str) -> list[Block]:
+        return detail_blocks(raw)
+
+    def parse_detail_page(
+        self, raw: str, *, item: ListItem | None = None
+    ) -> DetailPage:
+        return parse_detail_page(raw)
 
 
 # ── 纯函数 ───────────────────────────────────────────────────
@@ -231,3 +249,63 @@ def _https(url: str) -> str:
     if url.startswith("http://"):
         return "https://" + url[len("http://") :]
     return urljoin("https://fgk.chinatax.gov.cn/", url) if url.startswith("/") else url
+
+
+# ── 详情页 ───────────────────────────────────────────────────
+
+
+def parse_detail_page(html: str) -> DetailPage:
+    """解析总局详情页：完整正文 + 官方效力状态 + 官方注释。
+
+    实测结构（2026-12）：
+
+        p.arc_date > span.xg        效力状态：全文有效 / 全文废止 / 部分失效
+        p.arc_date > span.date      成文日期：2024-12-25
+        div.arc_cont                正文（Word 导出的富文本，一段一个 <p>）
+        div.zs > div.zscont         注释：「全文废止。参见：《…公告》（…）」
+    """
+    soup = BeautifulSoup(html, "lxml")
+    warnings: list[str] = []
+
+    body_node = soup.select_one("div.arc_cont")
+    if body_node is None:
+        body_node = soup.select_one("div.article") or soup.select_one("#zoom")
+        if body_node is not None:
+            warnings.append("未找到 div.arc_cont，正文取自 div.article 兜底")
+
+    blocks = document_blocks(body_node)
+    if not blocks:
+        warnings.append("详情页未解析出正文")
+
+    status = None
+    status_node = soup.select_one("p.arc_date span.xg")
+    if status_node is not None:
+        status = collapse(status_node.get_text()) or None
+    if not status:
+        # 兜底：只在页头区域找状态词（少数老页面没有 span.xg）。
+        # 不能扫整页 —— 正文里常出现「《旧办法》全文废止」这种句子，
+        # 整页扫描会把一篇现行有效的文件误标成已废止。
+        header = soup.select_one("p.arc_date") or soup.select_one("div.arc")
+        if header is not None:
+            header_text = collapse(header.get_text(" "))
+            for word in ("全文废止", "部分失效", "尚未生效", "全文有效"):
+                if word in header_text:
+                    status = word
+                    break
+
+    notes = ""
+    note_node = soup.select_one("div.zs div.zscont") or soup.select_one("div.zs")
+    if note_node is not None:
+        notes = collapse(note_node.get_text(" ", strip=True))
+        notes = notes.removeprefix("注释").strip()
+
+    return DetailPage(
+        body_blocks=blocks,
+        status=status,
+        notes=notes,
+        warnings=tuple(warnings),
+    )
+
+
+def detail_blocks(html: str) -> list[Block]:
+    return parse_detail_page(html).body_blocks

@@ -68,20 +68,54 @@ def test_ensure_creates_all_dirs(tmp_path):
         config_dir=root / "config",
         data_dir=root / "data",
         db_path=root / "data" / "state" / "kb.sqlite3",
+        kb_dir=root / "knowledge-base",
     )
 
     created = paths.ensure()
     assert {p.name for p in created} == {
         "data",
         "raw",
-        "md",
+        "knowledge-base",
+        "索引",
         "records",
         "reviews",
         "state",
         "logs",
     }
     assert paths.raw_dir.is_dir()
+    assert paths.kb_dir.is_dir()
+    assert paths.kb_index_dir.is_dir()
     assert paths.db_path.parent.is_dir()
 
     # 幂等：第二次不再新建任何东西
     assert paths.ensure() == []
+
+
+def test_required_dirs_keys(tmp_path):
+    """required_dirs() 的 key 是报错定位用的，改名/增删要显式反映在这里。"""
+    root = tmp_path / "proj"
+    paths = Paths.build(
+        root=root,
+        config_dir=root / "config",
+        data_dir=root / "data",
+        db_path=root / "data" / "state" / "kb.sqlite3",
+        kb_dir=root / "knowledge-base",
+    )
+
+    dirs = paths.required_dirs()
+    assert set(dirs) == {
+        "data",
+        "raw",
+        "kb",
+        "kb_index",
+        "records",
+        "reviews",
+        "state",
+        "logs",
+        "db_parent",
+    }
+    assert dirs["kb"] == paths.kb_dir
+    assert dirs["kb_index"] == paths.kb_index_dir
+    assert dirs["db_parent"] == paths.db_path.parent
+    # v1 的 md_dir 已删除，别再留一个平行的交付目录
+    assert not hasattr(paths, "md_dir")

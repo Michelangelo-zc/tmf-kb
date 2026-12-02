@@ -1,7 +1,7 @@
 [project]
 name = "tmfkb"
-version = "0.1.0"
-description = "TMF 政策法规知识库：抓取、解析、规则抽取，产出结构化 Markdown + SQLite 索引"
+version = "0.2.0"
+description = "TMF 政策法规知识库：抓取国家税务总局与外汇局政策法规，产出带条文双向索引的 Markdown 知识库"
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = [
@@ -9,7 +9,6 @@ dependencies = [
     "requests>=2.31",
     "beautifulsoup4>=4.12",
     "lxml>=5.0",
-    "jieba>=0.42",
 ]
 
 [project.optional-dependencies]

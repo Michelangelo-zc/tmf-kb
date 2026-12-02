@@ -59,6 +59,11 @@ def document_blocks(node: Tag | None) -> list[Block]:
             rows = tuple(tuple(row) for row in table_rows(element))
             if not rows:
                 continue
+            if _is_layout_table(rows):
+                # Word 导出的页面常用「一行一列的大表格」当版心，
+                # 正文全在单元格的 <p> 里。把表格当容器跳过，
+                # 让里面的段落按顺序出来，否则整篇会变成一个单元格。
+                continue
             emitted.add(id(element))
             blocks.append(Block(kind=KIND_TABLE, rows=rows))
             continue
@@ -93,6 +98,17 @@ def document_blocks(node: Tag | None) -> list[Block]:
         blocks = _blocks_from_line_breaks(node)
 
     return blocks
+
+
+def _is_layout_table(rows: tuple[tuple[str, ...], ...]) -> bool:
+    """一行一列、且单元格里是成段的正文 → 这是排版用的表格，不是数据表。"""
+    if len(rows) != 1:
+        return False
+    cells = [cell for cell in rows[0] if cell]
+    if len(cells) != 1:
+        return False
+    text = cells[0]
+    return len(text) >= 120 or "。" in text
 
 
 def _blocks_from_line_breaks(node: Tag) -> list[Block]:

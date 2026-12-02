@@ -1,9 +1,8 @@
 """环境自检：`tmfkb doctor`。
 
 自检的价值在于“在你写第一行业务代码之前，就把环境问题暴露干净”：
-Python 版本不对、依赖没装、SQLite 没编译 FTS5（后面全文检索要用）、
-配置写错、目录没权限、记录文件坏了、站点访问不了 —— 这几类问题里任何一个
-留到抓取阶段才炸，排查成本都会翻好几倍。
+Python 版本不对、依赖没装、配置写错、目录没权限、记录文件坏了、
+站点访问不了 —— 这几类问题里任何一个留到抓取阶段才炸，排查成本都会翻好几倍。
 
 状态只有四种：
   OK    通过
@@ -90,45 +89,53 @@ def check_dependencies() -> Check:
         missing.append("beautifulsoup4")
 
     try:
-        import jieba
+        import lxml
 
-        versions.append(f"jieba {jieba.__version__}")
+        versions.append(f"lxml {lxml.__version__}")
     except ImportError:
-        missing.append("jieba")
+        missing.append("lxml")
 
     if missing:
         return Check(
             "deps",
             FAIL,
             f"依赖缺失：{', '.join(missing)}",
-            hint="pip install PyYAML requests beautifulsoup4 lxml jieba",
+            hint="pip install -r requirements.txt（PyYAML requests beautifulsoup4 lxml）",
         )
     return Check("deps", OK, " · ".join(versions))
 
 
 def check_sqlite() -> Check:
-    """SQLite 版本 + FTS5 是否可用。中文全文检索靠 FTS5，缺了就得换解释器。"""
+    """SQLite 版本。账本只用普通表，不需要 FTS5（本期不做分词检索）。"""
     version = sqlite3.sqlite_version
     try:
         conn = sqlite3.connect(":memory:")
         try:
-            conn.execute("CREATE VIRTUAL TABLE probe USING fts5(body)")
+            conn.execute("CREATE TABLE probe(x)")
         finally:
             conn.close()
-    except sqlite3.OperationalError as exc:
+    except sqlite3.Error as exc:
         return Check(
             "sqlite",
             FAIL,
-            f"SQLite {version}，FTS5 不可用：{exc}",
-            hint="换用官方发行版 Python 或 conda 的 Python，这类构建通常自带 FTS5",
+            f"SQLite {version} 不可用：{exc}",
+            hint="换用官方发行版的 Python",
         )
-    return Check("sqlite", OK, f"SQLite {version}，FTS5 可用")
+    return Check("sqlite", OK, f"SQLite {version}")
 
 
 def check_config(config: AppConfig) -> Check:
     enabled = len(config.enabled_sources())
     total = len(config.sources)
-    detail = f"app.yaml + sources.yaml 校验通过（{total} 个源，启用 {enabled} 个）"
+    alias_part = (
+        f"aliases.yaml {len(config.aliases.map)} 条简称"
+        if config.aliases.map
+        else "未配 aliases.yaml（用内置忽略词）"
+    )
+    detail = (
+        f"app.yaml + sources.yaml 校验通过"
+        f"（{total} 个源，启用 {enabled} 个，{alias_part}）"
+    )
     if config.http.proxy:
         detail += f" · 代理 {config.http.proxy}"
     return Check("config", OK, detail)
@@ -150,7 +157,7 @@ def check_paths(config: AppConfig) -> Check:
             hint="检查目录权限，或改 app.yaml 的 paths.data_dir / 设 TMFKB_DATA_DIR",
         )
 
-    detail = f"数据目录可写：{paths.data_dir}"
+    detail = f"数据目录可写：{paths.data_dir} · 交付目录：{paths.kb_dir}"
     if created:
         names = "、".join(p.name for p in created)
         detail += f"（本次新建：{names}）"
@@ -194,6 +201,26 @@ def check_records(config: AppConfig) -> Check:
         "records",
         OK,
         "记录文件可解析：" + " · ".join(found) + f" · 合计 {total}",
+    )
+
+
+def check_kb(config: AppConfig) -> Check:
+    """交付目录是否已经有内容（第一次跑时为空是正常的）。"""
+    root = config.paths.kb_dir
+    if not root.is_dir():
+        return Check(
+            "knowledge-base",
+            WARN,
+            f"{root} 还不存在（第一次跑 update 后生成）",
+        )
+    files = sum(1 for _ in root.rglob("*.md"))
+    if files == 0:
+        return Check("knowledge-base", WARN, "交付目录是空的（先跑 tmfkb render）")
+    size = sum(path.stat().st_size for path in root.rglob("*.md"))
+    return Check(
+        "knowledge-base",
+        OK,
+        f"{files} 个 md · {size / 1024 / 1024:.1f} MB · {root}",
     )
 
 
@@ -365,6 +392,7 @@ def run_doctor(
     checks.append(check_config(config))
     checks.append(check_paths(config))
     checks.append(check_records(config))
+    checks.append(check_kb(config))
 
     if network:
         checks.extend(check_network(config))

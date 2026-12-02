@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import textwrap
-from pathlib import Path
 
 import pytest
 
@@ -24,6 +23,10 @@ def test_loads_valid_project(make_project):
     assert cfg.paths.data_dir == root / "data"
     assert cfg.paths.raw_dir == root / "data" / "raw"
     assert cfg.paths.db_path == root / "data" / "tmfkb.sqlite3"
+
+    # 交付目录单独放在 knowledge-base/，索引类交付物放在其下的「索引/」
+    assert cfg.paths.kb_dir == root / "knowledge-base"
+    assert cfg.paths.kb_index_dir == root / "knowledge-base" / "索引"
 
     assert cfg.http.user_agent.startswith("tmfkb/")
     assert cfg.http.min_interval_seconds == 2.0
@@ -44,6 +47,80 @@ def test_source_lookup_unknown_key(make_project):
     cfg = load_app_config(root=make_project())
     with pytest.raises(ConfigError, match="没有名为"):
         cfg.source("nope")
+
+
+def test_custom_kb_dir(make_project):
+    """paths.kb_dir 可配置，kb_index_dir 始终跟着它走。"""
+    app = textwrap.dedent(
+        """\
+        paths:
+          data_dir: data
+          kb_dir: 交付库
+
+        http:
+          user_agent: "tmfkb/0.1 (pytest)"
+          timeout_connect: 5
+          timeout_read: 15
+          min_interval_seconds: 2.0
+          max_retries: 2
+          backoff_base: 2.0
+          max_page_bytes: 1048576
+        """
+    )
+    root = make_project(app=app)
+    cfg = load_app_config(root=root)
+
+    assert cfg.paths.kb_dir == root / "交付库"
+    assert cfg.paths.kb_index_dir == root / "交付库" / "索引"
+
+
+def test_missing_aliases_uses_defaults(make_project):
+    """没有 config/aliases.yaml 时不报错，退回内置忽略词。"""
+    cfg = load_app_config(root=make_project())
+
+    assert cfg.aliases.map == {}
+    assert cfg.aliases.expand("征管法") is None
+    # 内置忽略词保证「按照本办法第三条规定」不会被错连成法规名
+    assert "本办法" in cfg.aliases.ignore
+    assert "有关规定" in cfg.aliases.ignore
+
+
+def test_aliases_loaded_from_yaml(make_project):
+    root = make_project()
+    (root / "config" / "aliases.yaml").write_text(
+        textwrap.dedent(
+            """\
+            version: 1
+
+            aliases:
+              征管法: 中华人民共和国税收征收管理法
+              增值税法: 中华人民共和国增值税法
+
+            ignore:
+              - 相关规定
+            """
+        ),
+        encoding="utf-8",
+    )
+
+    cfg = load_app_config(root=root)
+
+    assert cfg.aliases.map["征管法"] == "中华人民共和国税收征收管理法"
+    assert cfg.aliases.expand("增值税法") == "中华人民共和国增值税法"
+    assert "相关规定" in cfg.aliases.ignore
+    # 自定义 ignore 是追加，不是替换
+    assert "本办法" in cfg.aliases.ignore
+
+
+def test_aliases_unknown_field_rejected(make_project):
+    root = make_project()
+    (root / "config" / "aliases.yaml").write_text(
+        "version: 1\naliase:\n  征管法: 中华人民共和国税收征收管理法\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ConfigError, match="未知字段"):
+        load_app_config(root=root)
 
 
 def test_duplicate_source_key(make_project):
@@ -100,14 +177,15 @@ def test_fgk_requires_search_params(make_project):
         load_app_config(root=make_project(sources=sources))
 
 
-def test_sh_was_requires_list_url(make_project):
+def test_safe_requires_list_url(make_project):
+    """静态 HTML 源没有 list_url 就无从翻页。"""
     sources = textwrap.dedent(
         """\
         sources:
-          - key: sh
-            name: 上海
-            adapter: sh_was
-            base_url: https://shanghai.chinatax.gov.cn
+          - key: safe
+            name: 外汇局
+            adapter: safe_html
+            base_url: https://www.safe.gov.cn
         """
     )
     with pytest.raises(ConfigError, match="list_url"):
@@ -272,8 +350,8 @@ def test_fgk_requires_api_url(make_project):
         load_app_config(root=make_project(sources=sources))
 
 
-def test_sh_was_requires_channelid(make_project):
-    """上海的数据接口靠 channelid 定位，写错频道只会拿回一个 HTML 页面。"""
+def test_sh_was_adapter_removed(make_project):
+    """v2 已删除上海数据源，再写 sh_was 必须在加载阶段被白名单拦下。"""
     sources = textwrap.dedent(
         """\
         sources:
@@ -282,11 +360,13 @@ def test_sh_was_requires_channelid(make_project):
             adapter: sh_was
             base_url: https://shanghai.chinatax.gov.cn
             list_url: https://shanghai.chinatax.gov.cn/zcfw/zcfgk/zzs/
-            api_url: https://shanghai.chinatax.gov.cn/was5/web/search
         """
     )
-    with pytest.raises(ConfigError, match="channelid"):
+    with pytest.raises(ConfigError, match="白名单") as excinfo:
         load_app_config(root=make_project(sources=sources))
+    # 报错里应给出当前可用的适配器
+    message = str(excinfo.value)
+    assert "fgk_json" in message and "safe_html" in message
 
 
 def test_api_url_host_mismatch(make_project):

@@ -12,7 +12,6 @@ from tmfkb.extract.fields import (
     extract_citations,
     extract_effective_date,
     extract_fields,
-    extract_keywords,
     extract_summary,
 )
 
@@ -163,24 +162,6 @@ def test_summary_empty():
     assert extract_summary("") == ""
 
 
-# ── 关键词 ──────────────────────────────────────────────────
-
-
-def test_keywords_from_policy_text():
-    text = (
-        "跨国公司本外币跨境资金集中运营业务，是指跨国公司根据自身经营和管理需要，"
-        "集中运营管理境内外本外币资金，开展资金归集和余缺调剂、经常项目资金集中收付。"
-    )
-    keywords = extract_keywords(text, limit=8)
-    assert keywords
-    assert any("资金" in word for word in keywords)
-    assert len(keywords) <= 8
-
-
-def test_keywords_empty():
-    assert extract_keywords("") == []
-
-
 # ── 数字 ────────────────────────────────────────────────────
 
 
@@ -216,4 +197,5 @@ def test_extract_fields_returns_all():
     assert fields.basis
     assert fields.summary
     assert fields.citations == ["中华人民共和国增值税法"]
-    assert fields.keywords
+    # 本期不做分词，keywords 统一为空（站点也没提供可用关键词）
+    assert fields.keywords == []

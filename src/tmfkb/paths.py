@@ -70,7 +70,8 @@ class Paths:
     config_dir: Path
     data_dir: Path
     raw_dir: Path
-    md_dir: Path
+    kb_dir: Path
+    kb_index_dir: Path
     records_dir: Path
     reviews_dir: Path
     state_dir: Path
@@ -85,15 +86,18 @@ class Paths:
         config_dir: Path,
         data_dir: Path,
         db_path: Path,
+        kb_dir: Path,
     ) -> "Paths":
-        # raw 存原始 HTML/PDF，md 存导出的 Markdown，logs 存运行日志。
-        # 子目录名在这里写死，不让配置去配 —— 目录结构是约定，不是选项。
+        # raw 存原始页面，kb 存交付的 Markdown（这个目录要提交到 git），
+        # logs 存运行日志。子目录名在这里写死，不让配置去配 ——
+        # 目录结构是约定，不是选项。
         return cls(
             root=root,
             config_dir=config_dir,
             data_dir=data_dir,
             raw_dir=data_dir / "raw",
-            md_dir=data_dir / "md",
+            kb_dir=kb_dir,
+            kb_index_dir=kb_dir / "索引",
             records_dir=data_dir / "records",
             reviews_dir=data_dir / "reviews",
             state_dir=data_dir / "state",
@@ -106,7 +110,8 @@ class Paths:
         return {
             "data": self.data_dir,
             "raw": self.raw_dir,
-            "md": self.md_dir,
+            "kb": self.kb_dir,
+            "kb_index": self.kb_index_dir,
             "records": self.records_dir,
             "reviews": self.reviews_dir,
             "state": self.state_dir,

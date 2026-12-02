@@ -34,8 +34,68 @@ def test_init_schema_creates_tables(tmp_path):
             "SELECT name FROM sqlite_master WHERE type IN ('table','view')"
         )
     }
-    assert {"document", "attachment", "document_fts", "meta"} <= names
+    # v2 的账本：文档 + 附件 + 关系 + 条文引用 + 变更流水 + 跑批摘要
+    assert {
+        "document",
+        "attachment",
+        "relation",
+        "clause_ref",
+        "change_log",
+        "run",
+        "meta",
+    } <= names
+    # v1 的 FTS5 检索表已随分词/检索功能一起删除
+    assert "document_fts" not in names
+    assert SCHEMA_VERSION == 4
     assert schema_version(conn) == SCHEMA_VERSION
+    conn.close()
+
+
+def test_document_schema_is_v2(tmp_path):
+    """document 只存元数据；正文、FTS、旧的 body 列都不应再出现。"""
+    conn = connect(tmp_path / "kb.sqlite3")
+    init_schema(conn)
+    columns = {
+        row["name"] for row in conn.execute("PRAGMA table_info(document)")
+    }
+
+    assert "body" not in columns
+    assert {
+        "doc_key",
+        "doc_id",
+        "source_key",
+        "url",
+        "title",
+        "level",
+        "status",
+        "status_basis",
+        "article_count",
+        "content_sha256",
+        "md_path",
+        "gone",
+        "missing_count",
+    } <= columns
+    conn.close()
+
+
+def test_clause_ref_schema_is_v2(tmp_path):
+    """条文级引用的字段要能表达「本文第 N 条 → 他文第 M 条」及解析结果。"""
+    conn = connect(tmp_path / "kb.sqlite3")
+    init_schema(conn)
+    columns = {
+        row["name"] for row in conn.execute("PRAGMA table_info(clause_ref)")
+    }
+
+    assert {
+        "from_key",
+        "from_article",
+        "to_title_raw",
+        "to_key",
+        "to_article",
+        "kind",
+        "quote",
+        "resolved",
+    } <= columns
     conn.close()
 
 

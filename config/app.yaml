@@ -13,8 +13,12 @@
 # ─────────────────────────────────────────────────────────────
 
 paths:
-  # 运行期数据目录：原始页面、Markdown、SQLite、日志都放这里
+  # 运行期数据目录：原始页面、记录、SQLite、日志都放这里（不进 git）
   data_dir: data
+
+  # 交付目录：整理好的 Markdown 知识库，**要提交到 git**，
+  # 也是 TMF Copilot Agent 读取的那一层。相对路径以项目根为基准。
+  kb_dir: knowledge-base
 
   # SQLite 索引库的位置。默认不写 = 跟随 data_dir（即 <data_dir>/tmfkb.sqlite3），
   # 这样把 data_dir 搬到别处时，库会跟着走，不会出现“数据搬了、库在旧目录”。

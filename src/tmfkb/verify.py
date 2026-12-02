@@ -1,18 +1,19 @@
 """交付物一致性核对：`tmfkb verify`。
 
-开发文档的验收指标里有两条硬要求：「Markdown front matter 可解析率 100%」
-和「front matter 与 DB 一致性 100%（自动比对）」。这两条不能靠人抽查
-五千个文件，必须能一条命令反复跑，否则每次改渲染逻辑都不知道有没有改坏。
-
-核对的是四方，任何一方对不上都说明链路里有一步没跑或者跑错了：
+四方一致是交付的底线，不能靠人抽查五千个文件：
 
   记录（data/records/*.jsonl）   ← 抓取的产物，事实来源
     ↓ md_path
-  Markdown（data/md/**.md）       ← front matter 必须能解析、关键字段必须一致
-    ↓ doc_key
-  索引库（data/tmfkb.sqlite3）    ← doc_key 集合一致、indexed_sha 对得上
-    ↓ doc_key
-  目录 CSV（data/md/_catalog/）   ← 每条记录都有一行
+  Markdown（knowledge-base/）     ← front matter 可解析、关键字段与记录一致
+    ↓ doc_key + 引用边
+  SQLite 账本（data/tmfkb.sqlite3）← doc_key 集合一致、指纹一致
+    ↓
+  索引（knowledge-base/索引/）     ← CSV 覆盖全部记录
+
+v2 还多查两件事，这是「条文级双向索引」能成立的前提：
+
+  · 每条已解析的条文引用，目标文件里必须有对应的「被引用」行（严格对称）
+  · 每个被链到的 #art-N 锚点必须真的存在
 
 只读，不改任何文件。退出码：0 = 一致；1 = 有不一致；2 = 参数或配置错误。
 """
@@ -20,6 +21,7 @@
 from __future__ import annotations
 
 import csv
+import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -31,26 +33,40 @@ from .config import AppConfig
 from .errors import TmfkbError
 from .store import RecordStore
 
-#: 每类问题最多打印几条，避免一个系统性错误刷屏
-MAX_SHOWN = 8
-
-#: 孤儿文件最多记多少条（几千个孤儿时不要让报告变成几千行）
+MAX_SHOWN = 12
 MAX_ORPHANS = 20
 
 #: front matter 里必须存在的键
-REQUIRED_KEYS = ("md_schema", "doc_key", "title", "source_key", "content_sha256")
+REQUIRED_KEYS = (
+    "md_schema",
+    "id",
+    "title",
+    "source_key",
+    "source_url",
+    "status",
+    "status_basis",
+    "status_as_of",
+    "level",
+    "issue_date",
+    "md_path",
+    "content_sha256",
+    "cites",
+    "cited_by",
+)
+
+_ANCHOR = re.compile(r'<a id="([^"]+)"></a>')
 
 
 @dataclass
 class Diag:
-    """一个源的核对结果。"""
-
     source_key: str
     records: int = 0
     md_ok: int = 0
     md_missing: int = 0
     md_broken: int = 0
     mismatched: int = 0
+    anchors_bad: int = 0
+    links_missing: int = 0
     orphans: int = 0
     db_ok: int = 0
     db_missing: int = 0
@@ -84,7 +100,6 @@ def read_front_matter(path: Path) -> dict[str, Any]:
 
 
 def _text(value: Any) -> str:
-    """None 和空串在交付物里是等价的，比较时统一按空串。"""
     return "" if value is None else str(value).strip()
 
 
@@ -93,81 +108,21 @@ def _short(value: Any, limit: int = 40) -> str:
     return text if len(text) <= limit else text[:limit] + "…"
 
 
-def collect_md_files(config: AppConfig) -> dict[str, Path]:
-    """data/md 下所有 Markdown，键是相对项目根的路径（与记录里的 md_path 同格式）。"""
-    root = config.paths.root
-    found: dict[str, Path] = {}
-    if not config.paths.md_dir.is_dir():
-        return found
-    for path in config.paths.md_dir.rglob("*.md"):
-        found[path.relative_to(root).as_posix()] = path
-    return found
-
-
-def verify_source(
-    config: AppConfig,
-    source_key: str,
-    *,
-    records: dict[str, dict],
-    known_md_paths: set[str],
-    md_files: dict[str, Path],
-) -> Diag:
-    """核对单个源。`records` 只含本源，`known_md_paths` 含全部源。"""
-    diag = Diag(source_key=source_key, records=len(records))
-
-    for doc_key in sorted(records):
-        record = records[doc_key]
-        rel_path = record.get("md_path")
-        if not rel_path:
-            diag.md_missing += 1
-            diag.note(f"{doc_key}：记录里没有 md_path（还没跑 render）")
-            continue
-
-        path = config.paths.root / rel_path
-        if not path.is_file():
-            diag.md_missing += 1
-            diag.note(f"{doc_key}：Markdown 不存在 {rel_path}")
-            continue
-
-        try:
-            meta = read_front_matter(path)
-        except (OSError, ValueError) as exc:
-            diag.md_broken += 1
-            diag.note(f"{doc_key}：front matter 读不出来（{exc}）")
-            continue
-
-        problems = compare(record, meta)
-        if problems:
-            diag.mismatched += 1
-            diag.note(f"{doc_key}：" + "、".join(problems))
-        else:
-            diag.md_ok += 1
-
-    # 孤儿：记录里没有、磁盘上还在。检索用不到，但会误导人工查证
-    orphans = sorted(set(md_files) - known_md_paths)
-    diag.orphans = len(orphans)
-    for rel_path in orphans[:MAX_ORPHANS]:
-        diag.note(f"孤儿 Markdown：{rel_path}（记录里没有这篇）")
-    if len(orphans) > MAX_ORPHANS:
-        diag.note(f"孤儿 Markdown 还有 {len(orphans) - MAX_ORPHANS} 个未列出")
-
-    verify_db(config, source_key, records, diag)
-    return diag
-
-
 def compare(record: dict, meta: dict) -> list[str]:
     """front matter 与记录逐字段比对，返回不一致的字段说明。"""
     problems: list[str] = []
-
     missing = [key for key in REQUIRED_KEYS if key not in meta]
     if missing:
         problems.append("front matter 缺字段 " + "/".join(missing))
 
     pairs = (
-        ("doc_key", record.get("doc_key"), meta.get("doc_key")),
+        ("id", record.get("doc_key"), meta.get("id")),
         ("title", record.get("title"), meta.get("title")),
         ("doc_no", record.get("doc_no"), meta.get("doc_no")),
         ("issue_date", record.get("issue_date"), meta.get("issue_date")),
+        ("status", record.get("status"), meta.get("status")),
+        ("level", record.get("level"), meta.get("level")),
+        ("md_path", record.get("md_path"), meta.get("md_path")),
         ("content_sha256", record.get("content_sha256"), meta.get("content_sha256")),
     )
     for name, want, got in pairs:
@@ -176,68 +131,20 @@ def compare(record: dict, meta: dict) -> list[str]:
     return problems
 
 
-def verify_db(config: AppConfig, source_key: str, records: dict[str, dict], diag: Diag) -> None:
-    if not config.paths.db_path.is_file():
-        diag.note("索引库还不存在（先跑 index --rebuild）")
-        return
+def collect_md_files(config: AppConfig) -> dict[str, Path]:
+    """knowledge-base 下所有 Markdown，键是相对 **kb_dir** 的路径。
 
-    from .db import connect, ensure_schema
-
-    conn = connect(config.paths.db_path)
-    try:
-        ensure_schema(conn)
-        rows = {
-            row["doc_key"]: row
-            for row in conn.execute(
-                "SELECT doc_key, indexed_sha FROM document WHERE source_key = ?",
-                (source_key,),
-            )
-        }
-    finally:
-        conn.close()
-
-    stale = 0
-    for doc_key, record in records.items():
-        row = rows.get(doc_key)
-        if row is None:
-            diag.db_missing += 1
-            continue
-        if (row["indexed_sha"] or "") != (record.get("content_sha256") or ""):
-            stale += 1
-            continue
-        diag.db_ok += 1
-
-    extra = [key for key in rows if key not in records]
-    diag.db_stale = stale + len(extra)
-
-    if diag.db_missing:
-        diag.note(f"库中缺 {diag.db_missing} 篇（重跑 index --source {source_key}）")
-    if stale:
-        diag.note(f"库中 {stale} 篇内容是旧的（记录变了但索引没重建）")
-    if extra:
-        diag.note(f"库中多 {len(extra)} 篇（记录里已经没有，例如 {extra[0]}）")
-
-
-def verify_catalog(config: AppConfig, all_records: dict[str, dict]) -> tuple[bool, list[str]]:
-    """目录 CSV 必须覆盖全部记录，且没有多余行。"""
-    path = config.paths.md_dir / "_catalog" / "documents.csv"
-    if not path.is_file():
-        return False, [f"目录文件不存在：{path}（先跑 render）"]
-
-    with path.open(encoding="utf-8-sig", newline="") as handle:
-        rows = list(csv.DictReader(handle))
-
-    keys = {row.get("doc_key", "") for row in rows}
-    problems: list[str] = []
-    missing = sorted(set(all_records) - keys)
-    extra = sorted(keys - set(all_records))
-    if missing:
-        problems.append(f"目录缺 {len(missing)} 条，例如 {missing[0]}")
-    if extra:
-        problems.append(f"目录多 {len(extra)} 条，例如 {extra[0]}")
-    if len(rows) != len(all_records):
-        problems.append(f"目录 {len(rows)} 行、记录 {len(all_records)} 条，数量不对")
-    return not problems, problems
+    记录里的 md_path 也统一按 kb_dir 相对路径存（例如
+    `国家税务总局/法律/2024-12-25_中华人民共和国增值税法.md`），
+    这样整个知识库搬到别处，front matter 里的路径依然有效。
+    """
+    kb = config.paths.kb_dir
+    found: dict[str, Path] = {}
+    if not kb.is_dir():
+        return found
+    for path in kb.rglob("*.md"):
+        found[path.relative_to(kb).as_posix()] = path
+    return found
 
 
 def run_verify(
@@ -252,7 +159,6 @@ def run_verify(
         print(f"错误：没有这个数据源：{source}", file=sys.stderr)
         return 2
 
-    # 全库记录读一遍：孤儿判定和目录核对都要用「全部源」，不能只看本次核对的范围
     every: dict[str, dict] = {}
     for src in config.enabled_sources():
         path = config.paths.records_dir / f"{src.key}.jsonl"
@@ -264,33 +170,66 @@ def run_verify(
             print(f"错误：{exc}", file=sys.stderr)
             return 1
 
-    sources = [source] if source is not None else [s.key for s in config.enabled_sources()]
-    scope = every if source is None else {
-        key: value for key, value in every.items() if key.startswith(f"{source}/")
-    }
-    known_md_paths = {
-        record["md_path"] for record in every.values() if record.get("md_path")
-    }
+    if not every:
+        print("错误：还没有任何记录，先抓取。", file=sys.stderr)
+        return 1
+
     md_files = collect_md_files(config)
+    metas: dict[str, dict[str, Any]] = {}
+    anchors: dict[str, set[str]] = {}
 
     print("交付物核对", file=stream)
     print(file=stream)
-    print(f"{'源':<8}{'记录':>7}{'Markdown':>10}{'DB':>8}   问题", file=stream)
+    print(f"{'源':<8}{'记录':>7}{'Markdown':>10}{'账本':>8}   问题", file=stream)
 
     problems: list[tuple[str, str]] = []
-    for key in sources:
-        records = {
-            doc_key: value
-            for doc_key, value in scope.items()
-            if doc_key.startswith(f"{key}/")
-        }
-        diag = verify_source(
-            config,
-            key,
-            records=records,
-            known_md_paths=known_md_paths,
-            md_files=md_files,
-        )
+    diags: list[Diag] = []
+    for src in config.enabled_sources():
+        key = src.key
+        records = {k: v for k, v in every.items() if k.startswith(f"{key}/")}
+        if not records:
+            continue
+        diag = Diag(source_key=key, records=len(records))
+
+        for doc_key, record in sorted(records.items()):
+            rel_path = record.get("md_path")
+            if not rel_path:
+                diag.md_missing += 1
+                diag.note(f"{doc_key}：记录里没有 md_path（还没跑 render）")
+                continue
+            path = config.paths.kb_dir / rel_path
+            if not path.is_file():
+                diag.md_missing += 1
+                diag.note(f"{doc_key}：Markdown 不存在 {rel_path}")
+                continue
+            try:
+                meta = read_front_matter(path)
+            except (OSError, ValueError) as exc:
+                diag.md_broken += 1
+                diag.note(f"{doc_key}：front matter 读不出来（{exc}）")
+                continue
+
+            metas[doc_key] = meta
+            text = path.read_text(encoding="utf-8")
+            anchors[doc_key] = set(_ANCHOR.findall(text))
+
+            found = compare(record, meta)
+            expected = record.get("article_count") or 0
+            actual = len([a for a in anchors[doc_key] if a.startswith("art-")])
+            if expected and actual < expected:
+                diag.anchors_bad += 1
+                found.append(f"条文锚点少 {expected - actual} 个（正文切分与渲染不一致）")
+            if found:
+                diag.mismatched += 1
+                diag.note(f"{doc_key}：" + "、".join(found))
+            else:
+                diag.md_ok += 1
+
+        diag.orphans = _check_orphans(config, records, md_files, diag)
+        _check_links(records, metas, anchors, diag)
+        _verify_db(config, key, records, diag)
+        diags.append(diag)
+
         print(
             f"{key:<8}{diag.records:>7}{diag.md_ok:>10}{diag.db_ok:>8}   "
             f"{'有' if diag.failed else '无'}",
@@ -299,13 +238,12 @@ def run_verify(
         problems.extend((key, message) for message in diag.problems)
 
     if source is None:
-        ok, catalog_problems = verify_catalog(config, every)
-        if not ok:
-            problems.extend(("catalog", message) for message in catalog_problems)
+        problems.extend(("索引", message) for message in _verify_catalog(config, every))
 
     print(file=stream)
+    scope = len(every) if source is None else sum(d.records for d in diags)
     if not problems:
-        print(f"结论：{len(sources)} 个源、{len(scope)} 篇，四方一致。", file=stream)
+        print(f"结论：{len(diags)} 个源、{scope} 篇，四方一致；条文双向链接无断链。", file=stream)
         return 0
 
     print(f"结论：发现 {len(problems)} 处不一致", file=stream)
@@ -314,3 +252,119 @@ def run_verify(
     if len(problems) > MAX_SHOWN:
         print(f"  … 其余 {len(problems) - MAX_SHOWN} 处未列出", file=stream)
     return 1
+
+
+def _check_orphans(
+    config: AppConfig,
+    records: dict[str, dict],
+    md_files: dict[str, Path],
+    diag: Diag,
+) -> int:
+    known = {
+        record["md_path"] for record in records.values() if record.get("md_path")
+    }
+    candidates = {
+        rel: path
+        for rel, path in md_files.items()
+        if not rel.startswith("索引/") and path.name != "README.md"
+    }
+    orphans = sorted(set(candidates) - known)
+    for rel_path in orphans[:MAX_ORPHANS]:
+        diag.note(f"孤儿 Markdown：{rel_path}（记录里没有这篇）")
+    if len(orphans) > MAX_ORPHANS:
+        diag.note(f"孤儿 Markdown 还有 {len(orphans) - MAX_ORPHANS} 个未列出")
+    return len(orphans)
+
+
+def _check_links(
+    records: dict[str, dict],
+    metas: dict[str, dict[str, Any]],
+    anchors: dict[str, set[str]],
+    diag: Diag,
+) -> None:
+    """每条已解析引用都要在对方文件里有对称的「被引用」行，且锚点存在。"""
+    for doc_key, record in records.items():
+        for ref in record.get("clause_refs") or []:
+            if not ref.get("resolved"):
+                continue
+            target = ref.get("to_key")
+            article = ref.get("to_article")
+            if not target or target not in records:
+                continue
+            member = anchors.get(target)
+            if member is None:
+                continue
+            if article and f"art-{article}" not in member:
+                diag.links_missing += 1
+                diag.note(
+                    f"{doc_key} 引用 {target} 第{article}条，但对方文件没有 #art-{article} 锚点"
+                )
+                continue
+            back = metas.get(target) or {}
+            rows = back.get("cited_by") or []
+            hit = any(
+                _text(row.get("from")) == doc_key
+                and (row.get("article") or 0) == (article or 0)
+                for row in rows
+            )
+            if not hit:
+                diag.links_missing += 1
+                diag.note(f"{doc_key} → {target} 第{article}条：对方文件缺对应的「被引用」行")
+
+
+def _verify_db(config: AppConfig, source_key: str, records: dict[str, dict], diag: Diag) -> None:
+    if not config.paths.db_path.is_file():
+        diag.note("账本还不存在（先跑 index --rebuild）")
+        return
+
+    from .db import connect, ensure_schema
+
+    conn = connect(config.paths.db_path)
+    try:
+        ensure_schema(conn)
+        rows = {
+            row["doc_key"]: row["content_sha256"]
+            for row in conn.execute(
+                "SELECT doc_key, content_sha256 FROM document WHERE source_key = ?",
+                (source_key,),
+            )
+        }
+    finally:
+        conn.close()
+
+    stale = 0
+    for doc_key, record in records.items():
+        if doc_key not in rows:
+            diag.db_missing += 1
+            continue
+        if (rows[doc_key] or "") != (record.get("content_sha256") or ""):
+            stale += 1
+            continue
+        diag.db_ok += 1
+
+    extra = [key for key in rows if key not in records]
+    diag.db_stale = stale + len(extra)
+    if diag.db_missing:
+        diag.note(f"账本中缺 {diag.db_missing} 篇（重跑 index --source {source_key}）")
+    if stale:
+        diag.note(f"账本中 {stale} 篇指纹是旧的（记录变了但账本没重建）")
+    if extra:
+        diag.note(f"账本中多 {len(extra)} 篇（记录里已经没有，例如 {extra[0]}）")
+
+
+def _verify_catalog(config: AppConfig, all_records: dict[str, dict]) -> list[str]:
+    path = config.paths.kb_index_dir / "全部文件.csv"
+    if not path.is_file():
+        return [f"索引文件不存在：{path}（先跑 tmfkb catalog）"]
+
+    with path.open(encoding="utf-8-sig", newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    keys = {row.get("id", "") for row in rows}
+    problems: list[str] = []
+    missing = sorted(set(all_records) - keys)
+    extra = sorted(keys - set(all_records))
+    if missing:
+        problems.append(f"索引缺 {len(missing)} 条，例如 {missing[0]}")
+    if extra:
+        problems.append(f"索引多 {len(extra)} 条，例如 {extra[0]}")
+    return problems

@@ -1,0 +1,612 @@
+# 每周更新操作手册
+
+> 读者：第一次接手 `tmf-kb` 的人。
+> 事实基准：`src/tmfkb/update.py`、`src/tmfkb/crawl.py`、`src/tmfkb/state.py`、
+> `src/tmfkb/status.py`、`src/tmfkb/cli.py`。命令与参数以 `./bin/tmfkb --help` 为准。
+> 如果某天注释和代码打架，**以代码为准**。
+
+---
+
+## 0. 一句话版本
+
+每周找一个人、找一个网络稳定的时段，在项目根目录跑：
+
+```bash
+./bin/tmfkb update
+```
+
+一条命令完成：列表扫描 → 新文件抓详情 → 近 180 天详情刷新 → 规则重算 →
+状态推导 → 重写有变化的 Markdown → 重建索引 → 写更新日记。
+正常一周 **30~40 分钟**；季度做一次全量，约 **3 小时**。
+
+---
+
+## 1. 每周固定动作
+
+```bash
+cd /path/to/tmf-kb
+
+# 1) 先确认工作区干净：这样本周的 diff 才是本周的
+git status --short
+
+# 2) 环境与配置自检（秒级，不发网络请求）
+./bin/tmfkb doctor
+
+# 3) 预演：先看会变什么（详见第 3 节）
+./bin/tmfkb update --dry-run
+
+# 4) 正式更新
+./bin/tmfkb update
+
+# 5) 四方一致性核对（记录 / Markdown / SQLite / 索引）
+./bin/tmfkb verify
+
+# 6) 提交
+git add -A && git commit -m "每周更新 $(date +%F)"
+```
+
+只想更新一个源时加 `--source`：
+
+```bash
+./bin/tmfkb update --source fgk
+```
+
+`--source` 只影响抓取、分析和渲染；`catalog` / `index` 仍然按全库重建。
+
+### 1.1 预期耗时
+
+| 阶段 | 量级 | 耗时 | 说明 |
+| --- | --- | --- | --- |
+| 列表扫描 `fgk` | 493 页 × 2 秒 | ≈ 16~17 分钟 | 0.5 QPS，每页固定 10 条 |
+| 列表扫描 `safe` | 28 页 × 2 秒 | ≈ 1 分钟 | 第 29 页 404 即到底 |
+| 新增文件抓详情 | 每周几十篇 × 2 秒 | 几分钟 | `fgk` 必须抓详情；`safe` 抓详情就是它的列表流程 |
+| 近 180 天详情刷新 | 几百篇 × 2 秒 | ≈ 10~20 分钟 | 只刷新已有 `detail_path` 的记录 |
+| analyze / render / catalog / index | 5487 篇（当前） | 几分钟 | 纯本地，不联网 |
+| **合计** | | **30~40 分钟** | `update.py` 文件头写的就是这个量级 |
+
+季度全量（真正重抓所有详情页）约 **3 小时**，见第 5.4 节。
+
+> 列表扫描的 20 分钟是「真的发 493 次请求」的耗时。如果列表页命中本地缓存，
+> 会快很多，但也就看不到新文件了——这是当前实现的一个坑，见第 8 节。
+
+---
+
+## 2. 更新前先看什么
+
+1. **`git status --short` 应该是空的。** 有未提交改动时先弄清楚是什么；
+   否则本周的 diff 会和上周的遗留混在一起。
+2. **`./bin/tmfkb doctor` 应该 0 FAIL。** 重点关注：
+   - `[FAIL] config`：YAML 写错了，按错误里的 `文件: 字段` 改；
+   - `[FAIL] paths`：数据目录不可写；
+   - `[FAIL] records`：`data/records/*.jsonl` 有坏行，先修再抓。
+3. **网络与代理。** `app.yaml` 的 `proxy` 留空时，`requests` 会读
+   `HTTPS_PROXY` / `HTTP_PROXY`。不确定出网是否正常时：
+   ```bash
+   ./bin/tmfkb doctor --network
+   ```
+   两个源都应该是 `OK`；`WARN` 可以先看提示再决定要不要跑。
+
+---
+
+## 3. `--dry-run` 的输出怎么看
+
+`./bin/tmfkb update --dry-run` 会先照常扫描列表、抓新文件的详情，然后在
+**写 Markdown / 索引之前**停下，打印一段预演结果：
+
+```
+═══ 更新 2 个数据源（预演）
+
+── 列表扫描 fgk ─────────────────────────────
+...
+── 列表扫描 safe ─────────────────────────────
+...
+
+预演结果（未写入任何文件）：
+  新增 3 · 内容变化 1 · 状态变化 0 · 下架 0
+  [新增] fgk/c5252024
+  [新增] safe/27935
+  [内容变化] fgk/c100013
+```
+
+四个数字的含义（对应 `update.py` 的 `_diff()` / `_print_plan()`）：
+
+| 标签 | 判定 | 说明 |
+| --- | --- | --- |
+| **新增** | `doc_key` 在更新前不存在 | 第一次见到的文件 |
+| **内容变化** | `content_sha256` 变了 | 列表 JSON / 详情页 / 元数据有变化；会触发重解析、重渲染 |
+| **状态变化** | 记录里的 `status` 字段变了 | 例如官方从「全文有效」改成「全文废止」，或新废止文件生效 |
+| **下架** | 更新前有、更新后记录集合里没有 | 记录被移除；连续 3 次列表看不到的 `gone` 判定不在这里（见 3.1） |
+
+每个类别最多打印 **10 条**（`keys[:10]`）；完整的变更清单在正式更新后写入
+`knowledge-base/索引/更新记录.md`，最多列 200 条/类。
+
+### 3.1 预演的三个边界（当前代码）
+
+- **预演仍会抓取。** `--dry-run` 跳过的是 `_flag_missing()`、`analyze_all()`、
+  `render_all()`、`build_catalog()`、`index_all()` 和更新日记；但前面的
+  `crawl_source()` 没有 dry-run 开关，**原始页面和 `data/records/` 仍会被写入**。
+  想完全不动数据，只能在预演前自己备份 `data/`，或者接受这一点。
+- **预演不判「连续 3 次没出现」。** 这一步（`_flag_missing()`）在
+  `if not dry_run:` 分支里，预演不会执行。所以预演里的「下架」只反映记录集合的差集，
+  不代表本周真的会有文件被标 `gone`。
+- **「状态变化」的统计口径偏早。** `_diff()` 比较的是记录里的 `status` 字段，
+  而 `status` 要到后面的 `analyze_all()` 才重算。因此预演里的「状态变化」通常为 0；
+  真实的状态变化请以更新后的 `knowledge-base/索引/按状态.md` 和
+  `索引/更新记录.md` 为准。
+
+---
+
+## 4. 完整流程图（文字版）
+
+```
+┌─ 1. 列表扫描 ──────────────────────────────────────────────┐
+│ crawl_source(pages=MAX_PAGES=1000, skip_known=not full)   │
+│   fgk：493 页 JSON；safe：28 页 HTML                       │
+│   每页受 0.5 QPS 限速；末页 404 / 空页视为到底              │
+│   新文件（或内容变化的文件）：抓详情页                      │
+│   已抓过且 content_sha256 未变：skip_known 直接跳过详情     │
+└───────────────────────────┬────────────────────────────────┘
+                            ↓
+┌─ 2. 近 180 天详情刷新 ─────────────────────────────────────┐
+│ crawl_details(doc_keys=recent, refresh=True)              │
+│   只挑 issue_date >= 今天-180 天、且已有 detail_path 的记录 │
+│   覆盖「新文件废止/修改旧文件」这类常见变化                 │
+└───────────────────────────┬────────────────────────────────┘
+                            ↓
+┌─ 3. 消失判定（dry-run 不执行）──────────────────────────────┐
+│ _flag_missing()                                           │
+│   今天列表里没出现的记录：state.docs[].missing += 1         │
+│   连续 3 次（MISSING_THRESHOLD=3）→ gone=true + 事件        │
+└───────────────────────────┬────────────────────────────────┘
+                            ↓
+┌─ 4. 差异快照 ──────────────────────────────────────────────┐
+│ _diff(before, after) → 新增 / 内容变化 / 状态变化 / 下架    │
+└───────────────────────────┬────────────────────────────────┘
+                            ↓
+┌─ 5. 规则重算 ──────────────────────────────────────────────┐
+│ analyze_all()：字段抽取、条文切分、关系、条文引用、状态推导 │
+│   产出 status / status_basis / status_as_of / clause_refs  │
+│   产出 quality / review / article_count                     │
+└───────────────────────────┬────────────────────────────────┘
+                            ↓
+┌─ 6. 渲染 Markdown ─────────────────────────────────────────┐
+│ render_all()：knowledge-base/<站点>/<层级>/*.md             │
+│   文本完全相同的文件不重写；旧文件会被清理                  │
+└───────────────────────────┬────────────────────────────────┘
+                            ↓
+┌─ 7. 重建索引 ──────────────────────────────────────────────┐
+│ build_catalog() → knowledge-base/索引/                     │
+│  全部文件.csv/md、按税种.md、按状态.md、条文引用.csv/md      │
+│ index_all() → data/tmfkb.sqlite3                           │
+└───────────────────────────┬────────────────────────────────┘
+                            ↓
+┌─ 8. 更新日记 ──────────────────────────────────────────────┐
+│ SQLite：run 表 + change_log 表（账本存在时）                │
+│ Markdown：knowledge-base/索引/更新记录.md（最新在最上面）    │
+└────────────────────────────────────────────────────────────┘
+```
+
+对应到代码：
+
+| 步骤 | 函数 | 主要产出 |
+| --- | --- | --- |
+| 1 | `crawl.crawl_source()` | `data/raw/<源>/...`、`data/records/<源>.jsonl`、`data/state/<源>.json` |
+| 2 | `crawl.crawl_details()` | 记录的 `detail_path`、`detail_sha256`、`status_official`、`notes` |
+| 3 | `update._flag_missing()` | `state.docs[].missing` / `gone`、`state/events.jsonl` 的 `gone` 事件 |
+| 4 | `update._diff()` | 内存里的 `UpdateStats`（不落盘） |
+| 5 | `analyze.analyze_all()` | `status*`、`clause_refs`、`relations`、`quality`、`review` |
+| 6 | `render.render_all()` | `knowledge-base/<站点>/<层级>/*.md` |
+| 7 | `catalog.build_catalog()`、`index.index_all()` | `knowledge-base/索引/`、`data/tmfkb.sqlite3` |
+| 8 | `update._append_change_log()`、`_append_change_md()` | `run` / `change_log` 表、`索引/更新记录.md` |
+
+---
+
+## 5. 效力状态是怎么来的
+
+状态推导在 `src/tmfkb/status.py` 的 `derive()` 里，优先级从高到低：
+
+1. **页面自带官方状态**（`status_official`，只有 fgk 详情页有）
+   → 归一成四种状态之一，`status_basis = 官方标注`。
+2. **库里有另一篇文件废止它**（关系图里的 `repeals` 边）
+   → `status = 已废止`，`status_basis = 依据废止文件推定`；
+   `expire_date` 取废止文件的日期（没有日期就从证据文本里抠）。
+3. **生效日期在今天之后**（`effective_date > today`）
+   → `status = 尚未生效`，`status_basis = 官方标注`。
+4. **其余**
+   → `status = 现行有效`，`status_basis = 未发现废止文件推定`。
+
+官方状态词会被 `normalize_official()` 归一：
+
+| 页面写法 | 归一结果 |
+| --- | --- |
+| 「全文有效」「有效」 | 现行有效 |
+| 「全文废止」「失效」「废止」 | 已废止 |
+| 「部分失效」「部分废止」 | 部分失效 |
+| 「尚未生效」「未生效」 | 尚未生效 |
+| 认不出的写法 | `None`，退回第 2~4 条推定 |
+
+### 5.1 `status_basis` 与 `status_as_of`
+
+- **`status_basis`**：这个结论是怎么来的。只有三种取值：
+  - `官方标注`：站点页面上明确写了；
+  - `依据废止文件推定`：库里有文件废止了它；
+  - `未发现废止文件推定`：没有官方状态、也没有找到废止文件，按「现行有效」处理。
+- **`status_as_of`**：状态基准日，`analyze` 每次运行都写成**当天**。
+  它回答的是「这个结论截至哪天」。半年后有人拿它做合规判断，必须能看到这个日期。
+
+**为什么不能把推定说成官方结论？** 合规场景里最危险的一句话是「现行有效」。
+官网写的是官方结论；我们自己推出来的必须标清楚是推的，并且带基准日。
+这也是 `status_basis` 存在的唯一理由。
+
+### 5.2 官方标注与推定的两个例子
+
+- **官方标注（fgk）**：详情页 `p.arc_date > span.xg` 写着「全文废止」，
+  则 `status_official = 全文废止` → `status = 已废止`、`status_basis = 官方标注`。
+- **推定（safe）**：外汇局详情页**没有**状态字段。某篇新公告正文写「……废止
+  《某某办法》」，`analyze` 建出 `repeals` 边，被废止的那篇就得到
+  `status = 已废止`、`status_basis = 依据废止文件推定`，
+  `repealed_by` 指向新公告的 `doc_key`。
+
+`changes`、`repealed_by`、`amended_by`、`expire_date` 都是同一次推导的产物：
+`changes` 记录「哪天、被谁、因为什么」废止/修改；`repealed_by` 是第一个废止它的文件；
+`amended_by` 是所有修改过它的文件。
+
+### 5.3 为什么 `analyze` 每次都全量重算，却还需要季度全量
+
+`analyze` 确实每次都对**全库**重算规则、关系和状态（`analyze_all()` 默认处理所有源），
+所以「新文件废止旧文件」这种关系，即使旧文件半年没动，也会在下一周被算出来。
+
+真正需要季度全量的是另一件事：**旧文件自己的详情页可能被站点改了**。
+日常更新只刷新近 180 天发布的文件；半年前的文件详情页不会重抓，
+如果官网悄悄改了它的正文或效力状态，我们看不到。季度全量的目的，
+是把这些老文件重新抓一遍，确认「页面本身没变」，而不是重算规则。
+
+### 5.4 季度全量怎么做（注意 `--full` 的当前行为）
+
+`tmfkb update --full` 的设计意图是「所有详情页都重抓」。但**以当前代码为准**，
+`run_update()` 在 `full=True` 时只做了两件事：
+
+- `skip_known=False`：不再跳过「内容没变」的记录，所有列表条目都重新解析；
+- 跳过「近 180 天刷新」那一段（因为假定已经全量了）。
+
+它传给 `crawl_source()` 的仍然是 `refresh=False`，所以**详情页命中的还是本地缓存，
+不会重新下载**。也就是说，当前 `--full` 不会让官网上的状态变化被看到。
+
+要真正做到「所有详情页重抓」，两个源的命令不一样：
+
+```bash
+# fgk：详情页是独立的一级，用 --details 全量重抓（0.5 QPS，约 2.7 小时）
+./bin/tmfkb crawl --source fgk --details --refresh
+
+# safe：没有独立的详情阶段，普通 crawl 的 load_document 就是抓详情页；
+#       --refresh 会重抓列表页和每一篇详情页（28 页 + 559 篇，约 20 分钟）
+./bin/tmfkb crawl --source safe --pages 1000 --refresh
+
+# 再重算、重渲染、重建索引
+./bin/tmfkb update
+# 或者依次：analyze → render → index
+```
+
+> 注意：`crawl --source safe --details --refresh` 是**错的**。safe 适配器的
+> `wants_detail()` 是 `False`，`crawl_details()` 会直接报
+> 「不需要详情页（wants_detail=False）」并退出。`--details` 只对 fgk 这类
+> 需要额外抓详情页的源有效。
+
+顺序很重要：先重抓详情，再 `update`（或 `analyze` + `render` + `index`）。
+如果反过来，`update` 会先用旧缓存重算一遍，白跑。
+
+> 维护提示：如果以后要修 `--full`，正确做法是让 `run_update()` 在 `full=True` 时
+> 对所有 `wants_detail()` 为真的源调用 `crawl_details(refresh=True)`，
+> 而不是只把 `skip_known` 关掉。在修好之前，季度全量请用上面的命令。
+
+---
+
+## 6. 常见故障处理
+
+### 6.1 某个源 403 / 超时 / 429
+
+先看是**列表页**还是**详情页**：
+
+| 现象 | 代码行为 | 处理 |
+| --- | --- | --- |
+| 列表第 1 页 403/404 | 直接抛 `FetchError`，整轮 `update` 中止 | 先 `doctor --network`，确认地址还有效、出网正常；403 多半是 WAF/鉴权，不要硬试 |
+| 列表第 N 页（N>1）404 | 视为翻到底，正常结束 | 不用处理 |
+| fgk 详情页 403/404 | `_fetch_detail()` 捕获，记 `detail_failed`，记录保留 | 该篇 `detail_path` 为空，下次 `crawl --details` 会重试；不要因此删记录 |
+| safe 详情页 403/404 | 详情页就是 `load_document()`；失败会 `mark_missing`，记录保留 | 连续 3 次失败会标 `gone`（第 6.2 节）；先修网络/频率，别硬跑三轮 |
+| 超时 / 5xx / 429 | 按 `max_retries=3` 重试，退避 2/4/8 秒 | 持续失败就把 `min_interval_seconds` 调大（例如 3.0~5.0），**不能低于 2.0** |
+| 页面超过 8 MiB | `FetchError`，不解析 | 确认是不是异常页面；必要时调大 `max_page_bytes`（上限 64 MiB） |
+
+403 的排查顺序：
+
+1. `./bin/tmfkb doctor --network` 看是 `FAIL`（连不上）还是 `WARN`（403/WAF）；
+2. 检查 `HTTPS_PROXY` / `HTTP_PROXY` 是否指向公司代理；
+3. 确认没有并发、没有把间隔调小；
+4. 确认请求带 https + Referer（适配器默认带，`Adapter._get()` 用 `base_url + "/"`）；
+5. 仍然 403：按 `docs/sources.md` 第 5 节的合规约束处理——停、降频、联系人，
+   **不要换 IP/换 UA 绕过**。
+
+> 不要因为一个源挂了就连续跑三次 `update`。列表里连续 3 次看不到的记录会被标成
+> `gone`（`MISSING_THRESHOLD = 3`）；如果确实是站点整体不可用，先把该源
+> `enabled: false`，只更新另一个源。
+
+### 6.2 某一篇详情页 404
+
+两个源的行为不一样，别混为一谈：
+
+**fgk（有独立详情页）**
+
+- 单篇 404 **不会**立刻判下架。`_fetch_detail()` 只记 `detail_failed`，
+  记录和列表元数据都保留，`detail_path` 仍为空；
+- 下次 `crawl --source fgk --details` 会再试；
+- 这条路径**不**增加 `missing` 计数，所以详情页 404 本身不会把文件标成 `gone`。
+
+**safe（详情页就是 `load_document()`）**
+
+- 抓详情页失败会走 `crawl_source()` 的失败分支：`stats.failed += 1`，
+  并对该 `doc_key` 执行 `state.mark_missing()`；
+- 连续 **3 次**（`MISSING_THRESHOLD = 3`）失败后，`state` 里把该 `doc_key` 标成
+  `gone`，并写一条 `gone` 事件到 `data/state/events.jsonl`；
+  之后这条记录被重新组装时，`_flag_if_gone()` 会把 `gone = true` 写进记录；
+- 这就是「连续 3 次才判下架」的来源：政府站点偶发 404/超时很常见，一次就判会误伤。
+
+**共同的「下架」判定**
+
+- 除了抓取失败，`_flag_missing()` 还会对「今天列表里没出现」的记录累加 `missing`，
+  同样是连续 3 次才 `gone = true`；
+- 记录**不会删**，Markdown 也还在（`render_all()` 仍然渲染 `gone` 的记录），
+  只是 `gone` 字段为真，供后续统计/复核；
+- 如果某篇明明还在列表里、详情页却持续 404，多半是站点改了 URL 形态，
+  这时要改适配器的 URL 拼接规则，而不是等它「自动恢复」。
+
+### 6.3 正文为空
+
+症状：
+
+- `crawl` 输出里该篇 `0 字`；
+- 记录 `warnings` 里有「正文为空」（safe / fgk 列表解析）或
+  「详情页未解析出正文」（fgk 详情页）；
+- `quality` 分数低，`review = true`，进 `data/reviews/queue.jsonl`。
+
+处理：
+
+1. 打开 `data/raw/<源>/...` 下的原始页面，确认页面本身有没有正文；
+2. 如果原始页面有正文、解析为空：是选择器问题，改
+   `src/tmfkb/adapters/<站点>.py` 里的 `body_blocks()` / `parse_detail()`；
+3. 改完先离线重跑，不联网：
+   ```bash
+   ./bin/tmfkb crawl --source <key> --offline
+   # 只有 fgk 这类 wants_detail=True 的源需要下面这条；safe 上面一条就够了
+   ./bin/tmfkb crawl --source fgk --details --offline
+   ```
+4. 再 `./bin/tmfkb analyze --source <key>`、`./bin/tmfkb render --source <key>`；
+5. 把这一篇存成 `tests/fixtures/` 下的夹具，补一条回归测试，防止下次改坏。
+
+如果原始页面本身就是「附件下载页」或只有一张图，正文为空是合理的，不要硬凑；
+在 `warnings` 里留痕、进复核队列即可。
+
+### 6.4 引用解析率下降
+
+先定位：
+
+```bash
+./bin/tmfkb stats
+```
+
+输出里看两处：
+
+- `条文引用 N 条（M 篇有结构）· 引用解析率 X%`
+- `未解析引用 Top 10（补 config/aliases.yaml 后重跑 analyze）`
+
+更细的清单：
+
+- `knowledge-base/索引/条文引用.md`：`## 未解析引用 Top 30`
+- `data/reviews/unresolved_refs.jsonl`：每条未解析引用的
+  `doc_key` / `law` / `article` / `reason`
+
+常见原因是**简称没登记**：公文写「《征管法》第三十二条」，正文里永远不会出现全称。
+处理：
+
+1. 在 `config/aliases.yaml` 的 `aliases` 下补一行：
+   ```yaml
+   征管法: 中华人民共和国税收征收管理法
+   ```
+   左边是文中写法，右边是知识库里那篇文件的**正题名**；
+   不写「中华人民共和国」前缀也能命中（程序会去前缀再比一次）；
+2. 明显不是法规名的词（「本办法」「有关规定」）放进 `ignore`，宁可少连不可错连；
+3. **只重跑 analyze，不用重抓**：
+   ```bash
+   ./bin/tmfkb analyze
+   ./bin/tmfkb render
+   ./bin/tmfkb index
+   ```
+   下次 `update` 也会自动重算。
+
+如果解析率下降不是因为简称，而是因为某篇正文没抓到（见 6.3），
+先解决正文，再补简称。
+
+### 6.5 `verify` 报不一致
+
+```bash
+./bin/tmfkb verify              # 全库；同时检查索引 CSV
+./bin/tmfkb verify --source fgk # 只看一个源；不检查全库索引 CSV
+```
+
+退出码：`0` 一致；`1` 有不一致（最多列 12 处）；`2` 参数/配置错误。
+按报错类型定位：
+
+| 报错 | 含义 | 修复 |
+| --- | --- | --- |
+| `记录里没有 md_path（还没跑 render）` | 记录在，Markdown 没生成 | `./bin/tmfkb render --source <key>` |
+| `Markdown 不存在 <相对路径>` | 记录指向的文件被删了 | 重新 `render`；若是改名导致，先 `analyze` 再 `render` |
+| `front matter 读不出来` | 文件被手工改坏/编码不对 | 重新 `render` 覆盖 |
+| `title / status / level / content_sha256 不一致` | 记录与文件不同步 | `analyze` → `render`；必要时 `index` |
+| `条文锚点少 N 个` | 正文切分与渲染不一致 | `analyze` 重算条文，再 `render` |
+| `对方文件缺对应的「被引用」行` | 双向索引不对称 | `analyze` → `render` |
+| `账本中缺 N 篇 / 指纹是旧的 / 多 N 篇` | SQLite 没跟上记录 | `./bin/tmfkb index --source <key>`；结构变更时 `index --rebuild` |
+| `孤儿 Markdown` | 磁盘上有、记录里没有 | 重新 `render`（会清理旧文件）；确认无用后手工删 |
+| `索引缺 N 条 / 多 N 条` 或 `索引文件不存在` | `knowledge-base/索引/` 过期 | `./bin/tmfkb catalog` |
+
+一句话原则：**记录是事实来源**。先让 `data/records/` 正确（crawl/analyze），
+再让 Markdown 和账本跟上（render/index），最后才是索引（catalog）。
+不要反过来手工改 Markdown 去迁就 `verify`。
+
+---
+
+## 7. 中断了怎么续跑
+
+### 7.1 详情页补抓：天然断点续抓
+
+`crawl --details` 会扫描已有记录，只挑 **`detail_path` 为空** 的记录补抓：
+
+```bash
+./bin/tmfkb crawl --source fgk --details
+```
+
+> 这一节只适用于 `wants_detail()` 为真的源（目前是 fgk）。safe 没有独立的详情阶段，
+> 它的详情页就是 `load_document()` 抓的那份 HTML，不存在 `detail_path`，
+> 也就不存在 `--details` 续抓；失败篇目在下次普通 `crawl` 时重试。
+
+- 已经抓过的记录有 `detail_path`，重跑会跳过；
+- 中途 `Ctrl-C`（退出码 130）不会丢已落盘的数据：原始页面每篇一存，
+  记录每 40 条落一次盘（`FLUSH_EVERY = 40`）；
+- 想分批抓，用 `--limit`：
+  ```bash
+  ./bin/tmfkb crawl --source fgk --details --limit 500
+  ```
+  每批跑完再跑下一批，直到输出里「待抓 0 条」；
+- `--refresh` 会忽略 `detail_path`，把所有详情页重抓一遍——这是季度全量才用的，
+  日常续跑不要加。
+
+### 7.2 列表抓取：幂等
+
+- 原始页面按 URL 缓存，`--offline` 可以完全不联网重解析；
+- 记录按 `doc_key` 合并，重复跑不会产生重复条目；
+- 同样的输入跑两次，`data/records/*.jsonl` 逐字节相同（`fetched_at` 不参与比较），
+  `update` 里「新增/变化」不会因为重跑而虚增。
+
+### 7.3 `update` 中断
+
+直接重跑 `./bin/tmfkb update`：
+
+- 已抓的详情页有 `detail_path`，不会重复抓；
+- 列表页命中缓存时不会重新下载（这既是优点也是坑，见第 8 节）；
+- `analyze` / `render` / `index` 都是幂等的，重跑不会产生重复条文或重复记录；
+- `data/state/` 里的水位线和 `missing` 计数会保留，不要手工删。
+
+如果只中断在「列表扫描」阶段，重跑前先确认列表缓存是不是上周的（第 8 节），
+否则会「看起来跑完了，但没有新文件」。
+
+---
+
+## 8. 当前实现需要知道的四个细节
+
+这一节是读代码时核对出来的，不是设计文档里的说法。第一次接手请务必看完。
+
+### 8.1 列表页有缓存，`update` 默认不会重新下载列表
+
+`Adapter.get_list_text()` 在 `store` 存在且 `refresh=False` 时，直接读
+`data/raw/<源>/lists/` 下的缓存。`run_update()` 传给 `crawl_source()` 的是
+`refresh=False`，所以**第二次以后的 `update` 会重放上周的列表快照**，
+上游这周新发布的文件不会出现。
+
+每周跑之前，删掉列表缓存即可（它只是缓存，删了会重新下载，不影响记录）：
+
+```bash
+rm -rf data/raw/fgk/lists data/raw/safe/lists
+./bin/tmfkb update
+```
+
+或者只强制刷新一个源：
+
+```bash
+rm -rf data/raw/fgk/lists
+./bin/tmfkb update --source fgk
+```
+
+不要用 `crawl --refresh` 来刷新列表：那会连详情页一起重抓（fgk 约 2.7 小时）。
+如果以后要修，正确做法是给 `crawl_source()` 增加一个只刷新列表的参数，
+而不是把 `refresh=True` 整个传下去。
+
+### 8.2 `--full` 不会重抓详情页
+
+见 5.4：它只关掉 `skip_known`，详情页仍走缓存。季度全量：
+
+- fgk：`crawl --source fgk --details --refresh`
+- safe：`crawl --source safe --pages 1000 --refresh`
+
+### 8.3 `--dry-run` 仍会写 `data/`
+
+见 3.1：它只跳过 Markdown/索引/日记，不跳过抓取。不要把它当成「零副作用」。
+
+### 8.4 `status_as_of` 会让每周的 diff 看起来很大
+
+`analyze` 每次把 `status_as_of` 写成当天，而它会被渲染进每篇 Markdown 的 front matter。
+所以每周 `update` 后，**几乎所有 md 都会有改动**，但多数只是
+`status_as_of` 这一行日期变了。
+
+提交前看 diff 时，重点看：
+
+- `knowledge-base/索引/更新记录.md` 的「新增 / 内容变化 / 状态变化 / 下架」；
+- 正文部分的 `git diff`（排除 front matter 的日期）；
+- `git diff --stat` 里是否有异常大的单文件改动。
+
+不要因为「改了五千个文件」就以为出事了；也不要因此跳过 review。
+
+---
+
+## 9. 更新后怎么提交 git
+
+```bash
+git add -A && git commit -m "每周更新 $(date +%F)"
+```
+
+提交前建议：
+
+```bash
+./bin/tmfkb verify                 # 必须 0，不能带病提交
+git status --short                 # 看看都改了哪些
+git diff --stat                    # 有没有异常大的文件
+git diff knowledge-base/索引/更新记录.md   # 本周到底新增/变化/下架了什么
+```
+
+### 9.1 为什么 `data/` 不进 git
+
+`.gitignore` 里明确有 `data/`。原因：
+
+- **体积大**：`data/records/fgk.jsonl` 当前约 16 MB，`data/raw/` 约 142 MB，
+  `data/tmfkb.sqlite3` 当前约 155 MB；每周提交会把仓库迅速撑大；
+- **是运行期产物**：原始页面、记录、日志、状态都可以由 crawl/analyze 重放，
+  不是交付物；
+- **会制造无意义的冲突**：`data/state/*.json`、`events.jsonl` 每次运行都变，
+  多人/多机同步时几乎必然冲突；
+- **不适合做 code review**：没人能在 diff 里读 16 MB 的 JSONL。
+
+需要审计时，查 `knowledge-base/索引/更新记录.md` 和 SQLite 的 `run` / `change_log` 表；
+需要重放时，从 `data/raw/` 离线重跑（`--offline`）。
+
+### 9.2 为什么 `knowledge-base/` 要进 git
+
+- 它是**交付物**：TMF Copilot Agent 读的就是这一层，不是 `data/`；
+- 它是**纯文本**：Markdown 的 diff 可读、可 review、可回滚；
+- 它是**审计线索**：`索引/更新记录.md` 记录了每周的新增/变化/状态变化/下架，
+  配合 git 历史能回答「这份文件哪周改过」；
+- 它**不含敏感数据**：都是公开法规和由公开页面整理出的结构化字段。
+
+`knowledge-base/索引/` 也是生成物，但它属于交付物的一部分（导航、CSV、更新日记），
+所以一并提交；需要重建时随时 `./bin/tmfkb catalog`。
+
+---
+
+## 10. 一周检查清单
+
+- [ ] `git status --short` 干净（或已确认遗留改动）
+- [ ] `./bin/tmfkb doctor` 无 FAIL
+- [ ] （可选）`./bin/tmfkb doctor --network` 两个源都可达
+- [ ] 清理列表缓存：`rm -rf data/raw/fgk/lists data/raw/safe/lists`
+- [ ] `./bin/tmfkb update --dry-run`，确认「新增/内容变化」符合预期
+- [ ] `./bin/tmfkb update`，记下用时和失败数
+- [ ] 看 `knowledge-base/索引/更新记录.md` 的本周段落
+- [ ] `./bin/tmfkb verify` 退出码 0
+- [ ] `git add -A && git commit -m "每周更新 $(date +%F)"`
+- [ ] 每季度：fgk `crawl --source fgk --details --refresh`；safe
+      `crawl --source safe --pages 1000 --refresh`；再跑一次 `update`（见 5.4）

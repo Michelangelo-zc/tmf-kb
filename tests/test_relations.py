@@ -11,6 +11,7 @@ from __future__ import annotations
 import pytest
 
 from tmfkb.extract.fields import BasisRef, ChangeRef
+from tmfkb.extract.refs import KIND_CITE, RefCandidate, resolve_refs
 from tmfkb.relations import (
     AMENDS,
     IMPLEMENTS,
@@ -20,18 +21,26 @@ from tmfkb.relations import (
     build_index,
     build_relations,
     build_same_doc_edges,
-    extract_clause_refs,
     normalize_name,
 )
 
 
-def record(key: str, title: str, doc_no_norm: str | None = None, body_chars: int = 1000):
-    return {
+def record(
+    key: str,
+    title: str,
+    doc_no_norm: str | None = None,
+    body_chars: int = 1000,
+    article_count: int | None = None,
+):
+    result = {
         "doc_key": key,
         "title": title,
         "doc_no_norm": doc_no_norm,
         "body_chars": body_chars,
     }
+    if article_count is not None:
+        result["article_count"] = article_count
+    return result
 
 
 RECORDS = [
@@ -62,12 +71,52 @@ def test_resolve_by_doc_no():
     assert how == "exact"
 
 
+def test_resolve_alias():
+    """公文里写简称《征管法》，简称表负责展开成正题名。"""
+    index = build_index(
+        [record("fgk/1", "中华人民共和国税收征收管理法")],
+        aliases={"征管法": "中华人民共和国税收征收管理法"},
+    )
+    assert index.resolve("《征管法》") == ("fgk/1", "alias")
+
+
+def test_resolve_prefix_both_directions():
+    """库里题名与引用写法只差「中华人民共和国」前缀时，两边都要能对上。"""
+    full = build_index([record("fgk/1", "中华人民共和国税收征收管理法")])
+    short = build_index([record("fgk/2", "税收征收管理法")])
+    assert full.resolve("税收征收管理法") == ("fgk/1", "prefix")
+    assert short.resolve("中华人民共和国税收征收管理法") == ("fgk/2", "prefix")
+
+
 def test_resolve_contains_unique():
-    """引用常省掉「关于发布…的通知」这类前后缀。"""
-    index = build_index(RECORDS)
-    key, how = index.resolve("国家外汇管理局关于印发《银行外汇业务尽职免责规定（试行）》的通知")
+    """引用常省掉「关于印发…的通知」这类外壳，唯一包含匹配兜底。"""
+    index = build_index(
+        [
+            record(
+                "safe/2",
+                "国家外汇管理局关于印发《银行外汇业务尽职免责规定（试行）》的通知",
+            )
+        ]
+    )
+    key, how = index.resolve("银行外汇业务尽职免责规定（试行）")
     assert key == "safe/2"
-    assert how == "exact"
+    assert how == "contains"
+
+
+def test_article_count_is_indexed():
+    index = build_index(
+        [record("safe/1", "银行外汇业务尽职免责规定（试行）", article_count=12)]
+    )
+    assert index.article_count("safe/1") == 12
+    assert index.article_count("safe/unknown") is None
+
+
+def test_title_of_returns_record_title():
+    index = build_index(RECORDS)
+    assert index.title_of("safe/2") == (
+        "国家外汇管理局关于印发《银行外汇业务尽职免责规定（试行）》的通知"
+    )
+    assert index.title_of("safe/unknown") == ""
 
 
 def test_resolve_short_name_rejected():
@@ -152,12 +201,12 @@ def test_basis_not_duplicated_as_reference():
 def test_same_doc_points_to_richest_copy():
     records = [
         record("fgk/1", "某公告", "财税(2026)9号", body_chars=100),
-        record("sh/2", "某公告", "财税(2026)9号", body_chars=900),
+        record("safe/2", "某公告", "财税(2026)9号", body_chars=900),
     ]
     edges = build_same_doc_edges(records)
     assert edges["fgk/1"][0]["type"] == SAME_DOC
-    assert edges["fgk/1"][0]["to_key"] == "sh/2"
-    assert "sh/2" not in edges  # 主记录自己不需要指出去
+    assert edges["fgk/1"][0]["to_key"] == "safe/2"
+    assert "safe/2" not in edges  # 主记录自己不需要指出去
 
 
 def test_same_doc_ignores_unique_docs():
@@ -169,22 +218,28 @@ def test_same_doc_ignores_missing_doc_no():
     assert build_same_doc_edges(records) == {}
 
 
-# ── 条款引用 ────────────────────────────────────────────────
+# ── 条文引用（v2 起由 extract/refs.py 负责）────────────────
 
 
-def test_clause_refs_extracted():
-    text = "根据《中华人民共和国增值税法》第二十二条的规定，纳税人不得抵扣。"
-    refs = extract_clause_refs(text)
-    assert refs[0]["law"] == "中华人民共和国增值税法"
-    assert refs[0]["article_no"] == 22
-
-
-def test_clause_refs_skip_self_reference():
-    refs = extract_clause_refs("本条例第五条规定的情形除外。")
-    assert refs == []
-
-
-def test_clause_refs_dedupe():
-    text = "《增值税法》第十二条、第十二条"
-    refs = extract_clause_refs(text)
-    assert len(refs) == 1
+def test_ref_article_beyond_indexed_count_is_rejected():
+    """目标只切出 5 条，引用「第九十九条」显然是抄错了，不建边。"""
+    index = build_index(
+        [record("safe/1", "银行外汇业务尽职免责规定（试行）", article_count=5)]
+    )
+    out = resolve_refs(
+        [
+            RefCandidate(
+                law="银行外汇业务尽职免责规定（试行）",
+                article=99,
+                kind=KIND_CITE,
+                quote="……第九十九条……",
+            )
+        ],
+        from_key="safe/9",
+        from_article=1,
+        index=index,
+    )
+    assert len(out) == 1
+    assert out[0]["resolved"] is False
+    assert out[0]["to_key"] is None
+    assert "条号越界" in out[0]["reason"]

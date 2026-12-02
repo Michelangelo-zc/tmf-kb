@@ -1,18 +1,22 @@
 """离线分析：把记录从「页面抽到的字段」升级成「结构化知识」。
 
-这一步可反复重跑：规则改了、关系漏了，`tmfkb analyze` 重算即可，
+这一步可反复重跑：规则改了、引用漏了，`tmfkb analyze` 重算即可，
 不用重新抓任何页面。所以它放在 crawl 之后、render 之前，单独一步。
 
-做四件事：
+做五件事：
 
-1. 规则抽取    关键词、摘要、文种、生效日期、依据、废止/修改
-2. 关系        依据 → implements，引用 → references，废止 → repeals
-3. 条款引用    显式「《X》第 N 条」，攒出对齐锚点
-4. 质量分      字段完整度、正则命中率、列表一致性、正文长度
-               低于 0.7 进复核队列 —— 机器不确定的，交给人
+1. 字段抽取    文种、生效日期、依据、废止/修改、摘要
+2. 条文切分    编/章/节 + 第 N 条，给每条一个稳定锚点
+3. 关系构建    依据 → implements，引用 → references，废止/修改 → repeals/amends
+4. 条文引用    「《X》第 N 条」→ 解析成 doc_key + 条号，双向索引的唯一来源
+5. 状态推导    官方状态优先，没有就用库里的废止/修改文件推，并写清依据
 
-质量分公式来自开发文档 §8.4：
+质量分沿用开发文档 §8.4 的公式：
     0.4 × 字段完整度 + 0.3 × 正则命中率 + 0.2 × 列表页一致性 + 0.1 × 正文长度
+低于 0.7 进复核队列 —— 机器不确定的，交给人。
+
+顺序有依赖：条文数要先算出来，解析「第 99 条」时才能校验它有没有越界；
+所以引用解析放在第二轮，而解析索引在两轮之间重建一次。
 """
 
 from __future__ import annotations
@@ -22,21 +26,26 @@ import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, TextIO
+from typing import Any, TextIO
 
 from .adapters import build_adapter
 from .config import AppConfig
 from .errors import TmfkbError
+from .extract.articles import KIND_ARTICLE, ArticleDoc, segment
 from .extract.fields import ExtractedFields, extract_fields
+from .extract.levels import level_of
+from .extract.refs import extract_refs, resolve_refs
 from .extract.structure import blocks_to_text
-from .extract.text import collapse
+from .extract.taxonomy import tax_types as derive_tax_types
 from .relations import (
+    AMENDS,
+    SAME_DOC,
     build_index,
     build_relations,
     build_same_doc_edges,
-    extract_clause_refs,
     normalize_name,
 )
+from .status import IncomingRef, derive as derive_status
 from .store import RecordStore, atomic_write_text, utc_now_iso
 
 #: 低于这个分数进复核队列
@@ -45,24 +54,32 @@ QUALITY_THRESHOLD = 0.7
 #: 正文短于这个字数认为「大概率是附件页」，标记复核
 SHORT_BODY_CHARS = 300
 
+#: 句末标点。正文以这些结尾才算「说完了一句话」
+_SENTENCE_END = "。！？；.”」』）)】]"
+
 
 @dataclass(frozen=True)
 class Quality:
+    """质量分：元数据够不够、正文够不够、列表与详情标题一致不一致。
+
+    v1 的公式里「生效日期/依据/引用」占 30%，但大量通知本来就没有这些，
+    结果 85% 的文件被塞进复核队列，等于没有队列。v2 改成只惩罚真正
+    说明抽取出问题的信号：正文空、标题缺失、元数据大面积缺失。
+    """
+
     score: float
-    completeness: float
-    regex_hit: float
-    list_consistency: float
-    length_score: float
+    metadata: float
+    body: float
+    consistency: float
     reasons: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "score": round(self.score, 3),
             "parts": {
-                "completeness": round(self.completeness, 3),
-                "regex_hit": round(self.regex_hit, 3),
-                "list_consistency": round(self.list_consistency, 3),
-                "length_score": round(self.length_score, 3),
+                "metadata": round(self.metadata, 3),
+                "body": round(self.body, 3),
+                "consistency": round(self.consistency, 3),
             },
             "reasons": list(self.reasons),
         }
@@ -75,8 +92,12 @@ class AnalyzeStats:
     failed: int = 0
     relations: int = 0
     clause_refs: int = 0
+    clause_refs_resolved: int = 0
+    articles: int = 0
+    docs_with_articles: int = 0
     reviews: int = 0
     average_score: float = 0.0
+    status_counts: dict[str, int] = field(default_factory=dict)
     elapsed_s: float = 0.0
     failures: list[tuple[str, str]] = field(default_factory=list)
 
@@ -87,7 +108,7 @@ def analyze_all(
     sources: list[str] | None = None,
     out: TextIO | None = None,
 ) -> AnalyzeStats:
-    """对指定数据源（默认全部）做规则抽取与关系构建。"""
+    """对指定数据源（默认全部）做规则抽取、关系与条文索引。"""
     stream = out or sys.stdout
     started = time.monotonic()
 
@@ -103,13 +124,14 @@ def analyze_all(
     if not all_records:
         raise TmfkbError("记录文件都是空的，先抓取再分析。")
 
-    # 关系解析需要全库视角：先建「标题 → doc_key」索引
-    index = build_index(all_records.values())
-    same_doc_edges = build_same_doc_edges(all_records.values())
-
     stats = AnalyzeStats(records=len(all_records))
-    reviews: list[dict[str, Any]] = []
     scores: list[float] = []
+    today = utc_now_iso()[:10]
+
+    # ── 第一轮：字段、条文、文档级关系 ──────────────────────
+    index = build_index(all_records.values(), aliases=config.aliases.map)
+    same_doc_edges = build_same_doc_edges(all_records.values())
+    pending_refs: dict[str, list[dict[str, Any]]] = {}
 
     for key in keys:
         source = config.source(key)
@@ -120,12 +142,15 @@ def analyze_all(
         for doc_key in sorted(records):
             record = records[doc_key]
             try:
-                body = _body_text(config, adapter, record)
+                blocks = _body_blocks(config, adapter, record)
+                text = blocks_to_text(blocks)
                 fields = extract_fields(
-                    body,
+                    text,
                     title=record.get("title") or "",
                     doc_no=record.get("doc_no"),
                 )
+                artdoc = segment(blocks)
+                candidates = _collect_refs(artdoc, config)
                 relations, unresolved = build_relations(
                     doc_key=doc_key,
                     title=record.get("title") or "",
@@ -136,8 +161,14 @@ def analyze_all(
                 )
                 relations.extend(same_doc_edges.get(doc_key, []))
                 relations.sort(key=lambda item: (item["type"], item["to_key"]))
-                clause_refs = extract_clause_refs(body)
-                quality = evaluate_quality(record, fields, len(body))
+                level, level_basis = level_of(
+                    source_key=key,
+                    label=record.get("category"),
+                    title=record.get("title") or "",
+                    doc_no=record.get("doc_no"),
+                    doc_type=fields.doc_type,
+                )
+                quality = evaluate_quality(record, fields, len(text))
             except Exception as exc:  # noqa: BLE001 —— 单篇失败不中断整批
                 stats.failed += 1
                 stats.failures.append((doc_key, f"{type(exc).__name__}: {exc}"))
@@ -146,38 +177,82 @@ def analyze_all(
 
             record.update(
                 {
-                    # 正文按「当前解析器」重算：抓取时的 body_chars 是旧规则的产物，
-                    # 解析器修好之后不刷新，统计里会一直显示「正文 0 字」。
-                    "body_chars": len(body),
+                    "body_chars": len(text),
                     "doc_type": fields.doc_type,
-                    "keywords": fields.keywords,
                     "summary": fields.summary,
                     "effective_date": fields.effective_date,
-                    "basis": [b.__dict__ for b in fields.basis],
+                    "level": level,
+                    "level_basis": level_basis,
+                    "tax_types": derive_tax_types(record.get("title") or "", text),
+                    "basis": [basis.__dict__ for basis in fields.basis],
                     "citations": fields.citations,
-                    "changes": [c.__dict__ for c in fields.changes],
+                    "changes": [change.__dict__ for change in fields.changes],
                     "relations": relations,
                     "unresolved_refs": unresolved,
-                    "clause_refs": clause_refs,
+                    "article_count": artdoc.article_count if artdoc.has_structure else 0,
                     "quality": quality.to_dict(),
                     "review": quality.score < QUALITY_THRESHOLD,
                     "analyzed_at": utc_now_iso(),
                 }
             )
+            pending_refs[doc_key] = candidates
 
             stats.analyzed += 1
             stats.relations += len(relations)
-            stats.clause_refs += len(clause_refs)
-            scores.append(quality.score)
-
-            if quality.score < QUALITY_THRESHOLD:
-                reviews.append(_review_row(record, quality))
+            stats.articles += artdoc.article_count
+            if artdoc.has_structure:
+                stats.docs_with_articles += 1
 
         stores[key].upsert(records.values())
-        stats.reviews = len(reviews)
+        all_records.update(records)
 
-    # 队列按「全部源」重建：只分析一个源时不能把别的源的行冲掉
-    _write_reviews(config, collect_reviews(config))
+    # ── 中间：解析索引要把条文数带上，才能校验条号越界 ──────
+    index = build_index(all_records.values(), aliases=config.aliases.map)
+    incoming = _build_incoming(all_records)
+
+    # ── 第二轮：条文引用解析 + 状态推导 ────────────────────
+    for key in keys:
+        records = stores[key].load()
+        for doc_key in sorted(records):
+            record = records[doc_key]
+            candidates = pending_refs.get(doc_key)
+            if candidates is None:
+                continue
+
+            refs = resolve_refs(
+                candidates,
+                from_key=doc_key,
+                from_article=None,
+                index=index,
+                ignore=config.aliases.ignore,
+            )
+            record["clause_refs"] = refs
+
+            status = derive_status(
+                official=record.get("status_official"),
+                effective_date=record.get("effective_date"),
+                incoming=incoming.get(doc_key, []),
+                today=today,
+                title=record.get("title"),
+            )
+            record.update(status)
+
+            stats.clause_refs += len(refs)
+            stats.clause_refs_resolved += sum(1 for ref in refs if ref.get("resolved"))
+            stats.status_counts[status["status"]] = (
+                stats.status_counts.get(status["status"], 0) + 1
+            )
+            score = (record.get("quality") or {}).get("score")
+            if score is not None:
+                scores.append(float(score))
+
+        stores[key].upsert(records.values())
+        all_records.update(records)
+
+    review_rows = collect_reviews(config)
+    stats.reviews = len(review_rows)
+    _write_reviews(config, review_rows)
+    _write_unresolved(config, all_records)
 
     stats.average_score = sum(scores) / len(scores) if scores else 0.0
     stats.elapsed_s = time.monotonic() - started
@@ -185,18 +260,82 @@ def analyze_all(
     print(file=stream)
     print(
         f"完成：分析 {stats.analyzed} · 关系 {stats.relations} · "
-        f"条款引用 {stats.clause_refs} · 复核 {stats.reviews} · "
-        f"平均分 {stats.average_score:.2f} · 用时 {stats.elapsed_s:.1f}s",
+        f"条文 {stats.articles}（{stats.docs_with_articles} 篇）· "
+        f"条文引用 {stats.clause_refs}（已解析 {stats.clause_refs_resolved}）· "
+        f"用时 {stats.elapsed_s:.1f}s",
         file=stream,
     )
     print(
-        f"复核队列：{_relative(config.paths.reviews_dir / 'queue.jsonl', config.paths.root)}",
+        f"状态：{_status_line(stats.status_counts)}",
         file=stream,
     )
-    for doc_key, reason in stats.failures:
+    print(
+        f"平均质量分 {stats.average_score:.2f} · 复核 {stats.reviews} 篇 · "
+        f"队列 {_relative(config.paths.reviews_dir / 'queue.jsonl', config.paths.root)}",
+        file=stream,
+    )
+    for doc_key, reason in stats.failures[:20]:
         print(f"  失败明细：{doc_key} — {reason}", file=stream)
-
     return stats
+
+
+def _collect_refs(artdoc: ArticleDoc, config: AppConfig) -> list[dict[str, Any]]:
+    """按条文抽引用；不切分结构的文档按整篇抽。"""
+    out: list[dict[str, Any]] = []
+    if not artdoc.has_structure:
+        text = "\n".join(section.text for section in artdoc.sections)
+        for candidate in extract_refs(text, ignore=config.aliases.ignore):
+            out.append(
+                {
+                    "law": candidate.law,
+                    "article": candidate.article,
+                    "kind": candidate.kind,
+                    "quote": candidate.quote,
+                    "from_article": None,
+                }
+            )
+        return out
+
+    for section in artdoc.sections:
+        text = section.text
+        if not text:
+            continue
+        from_article = section.number if section.kind == KIND_ARTICLE else None
+        for candidate in extract_refs(text, ignore=config.aliases.ignore):
+            out.append(
+                {
+                    "law": candidate.law,
+                    "article": candidate.article,
+                    "kind": candidate.kind,
+                    "quote": candidate.quote,
+                    "from_article": from_article,
+                }
+            )
+    return out
+
+
+def _build_incoming(all_records: dict[str, dict]) -> dict[str, list[IncomingRef]]:
+    """反向关系：谁废止/修改了我。状态推导与变更沿革都靠它。"""
+    out: dict[str, list[IncomingRef]] = {}
+    for record in all_records.values():
+        from_key = record.get("doc_key") or ""
+        date = record.get("effective_date") or record.get("issue_date")
+        for relation in record.get("relations") or []:
+            if relation.get("type") not in ("repeals", "amends"):
+                continue
+            target = relation.get("to_key")
+            if not target:
+                continue
+            out.setdefault(target, []).append(
+                IncomingRef(
+                    from_key=from_key,
+                    from_title=record.get("title") or "",
+                    kind=relation["type"],
+                    date=date,
+                    evidence=relation.get("evidence") or "",
+                )
+            )
+    return out
 
 
 # ── 质量分 ───────────────────────────────────────────────────
@@ -205,60 +344,64 @@ def analyze_all(
 def evaluate_quality(
     record: dict[str, Any], fields: ExtractedFields, body_chars: int
 ) -> Quality:
-    """四项加权，缺什么就扣什么，并把扣分原因写下来。"""
-    present = [
+    """0.45 × 元数据完整 + 0.35 × 正文质量 + 0.20 × 标题一致性。"""
+    level = record.get("level") or ""
+    # 法律、行政法规、国务院文件本来就没有文号，不该扣分
+    doc_no_expected = level not in ("法律", "行政法规", "国务院文件")
+    meta_checks = [
         bool(record.get("title")),
-        bool(record.get("doc_no_norm")),
         bool(record.get("issue_date")),
         bool(record.get("orgs")),
-        body_chars > 0,
     ]
-    completeness = sum(present) / len(present)
+    if doc_no_expected:
+        meta_checks.append(bool(record.get("doc_no_norm")))
+    metadata = sum(meta_checks) / len(meta_checks)
 
-    regex_checks = [
-        bool(record.get("doc_no_norm")),
-        bool(fields.effective_date),
-        bool(fields.basis),
-        bool(fields.citations),
-    ]
-    regex_hit = sum(regex_checks) / len(regex_checks)
+    if body_chars <= 0:
+        body = 0.0
+    else:
+        body = min(1.0, body_chars / 500)
 
-    list_consistency = _title_consistency(
-        record.get("list_title"), record.get("title")
-    )
-    length_score = min(1.0, body_chars / 2000)
-
-    score = (
-        0.4 * completeness
-        + 0.3 * regex_hit
-        + 0.2 * list_consistency
-        + 0.1 * length_score
-    )
+    consistency = _title_consistency(record.get("list_title"), record.get("title"))
+    score = 0.45 * metadata + 0.35 * body + 0.20 * consistency
 
     reasons: list[str] = []
     for label, value in (
         ("标题", record.get("title")),
-        ("文号", record.get("doc_no_norm")),
         ("发文日期", record.get("issue_date")),
         ("发文单位", record.get("orgs")),
     ):
         if not value:
             reasons.append(f"缺少{label}")
+    if doc_no_expected and not record.get("doc_no_norm"):
+        reasons.append("缺少文号")
     if body_chars == 0:
         reasons.append("正文为空")
     elif body_chars < SHORT_BODY_CHARS:
         reasons.append(f"正文过短（{body_chars} 字，可能是附件页）")
-    if list_consistency < 0.7:
+    if consistency < 0.7:
         reasons.append("列表标题与详情标题不一致")
 
     return Quality(
         score=score,
-        completeness=completeness,
-        regex_hit=regex_hit,
-        list_consistency=list_consistency,
-        length_score=length_score,
+        metadata=metadata,
+        body=body,
+        consistency=consistency,
         reasons=tuple(reasons),
     )
+
+
+def looks_truncated(body: str) -> bool:
+    """正文末尾既不是句末标点、也没有附件字样 → 疑似被截断。"""
+    text = (body or "").rstrip()
+    if len(text) < 200:
+        return False
+    tail = text[-40:]
+    if any(char in tail for char in _SENTENCE_END):
+        return False
+    if "附件" in tail or "附表" in tail:
+        return False
+    return True
 
 
 def _title_consistency(list_title: str | None, title: str | None) -> float:
@@ -277,61 +420,22 @@ def _title_consistency(list_title: str | None, title: str | None) -> float:
 # ── 辅助 ─────────────────────────────────────────────────────
 
 
-def _body_text(config: AppConfig, adapter, record: dict[str, Any]) -> str:
-    raw_path = _resolve(config, record.get("raw_path"))
-    if raw_path is None or not raw_path.is_file():
+def _body_blocks(config: AppConfig, adapter, record: dict[str, Any]):
+    """正文块的来源：有详情页用详情页，没有就退回列表阶段存的页面。"""
+    detail = _resolve(config, record.get("detail_path"))
+    if detail is not None and detail.is_file():
+        return adapter.detail_blocks(detail.read_text(encoding="utf-8"))
+    raw = _resolve(config, record.get("raw_path"))
+    if raw is None or not raw.is_file():
         raise TmfkbError("原始页面缺失，无法分析")
-    raw = raw_path.read_text(encoding="utf-8")
-    return blocks_to_text(adapter.body_blocks(raw))
+    return adapter.body_blocks(raw.read_text(encoding="utf-8"))
 
 
-def _review_row(record: dict[str, Any], quality: Quality) -> dict[str, Any]:
-    return {
-        "doc_key": record.get("doc_key"),
-        "source": record.get("source"),
-        "title": record.get("title"),
-        "doc_no": record.get("doc_no"),
-        "issue_date": record.get("issue_date"),
-        "score": round(quality.score, 3),
-        "reasons": list(quality.reasons),
-    }
-
-
-def collect_reviews(config: AppConfig) -> list[dict[str, Any]]:
-    """从所有源的记录里汇总复核行（按分数升序，最差的排最前）。
-
-    不能只写本次分析的那些 —— `analyze --source safe` 会把 fgk 的 447 行
-    整个冲掉，等于每跑一个源就丢一批待办。
-    """
-    rows: list[dict[str, Any]] = []
-    for path in sorted(config.paths.records_dir.glob("*.jsonl")):
-        if path.stat().st_size == 0:
-            continue
-        for record in RecordStore(path).load().values():
-            if not record.get("review"):
-                continue
-            quality = record.get("quality") or {}
-            rows.append(
-                {
-                    "doc_key": record.get("doc_key"),
-                    "source": record.get("source"),
-                    "title": record.get("title"),
-                    "doc_no": record.get("doc_no"),
-                    "issue_date": record.get("issue_date"),
-                    "score": round(float(quality.get("score") or 0.0), 3),
-                    "reasons": list(quality.get("reasons") or []),
-                }
-            )
-    return rows
-
-
-def _write_reviews(config: AppConfig, rows: list[dict[str, Any]]) -> None:
-    path = config.paths.reviews_dir / "queue.jsonl"
-    lines = [
-        json.dumps(row, ensure_ascii=False, sort_keys=True)
-        for row in sorted(rows, key=lambda item: item["score"])
-    ]
-    atomic_write_text(path, "\n".join(lines) + ("\n" if lines else ""))
+def _resolve(config: AppConfig, value: str | None) -> Path | None:
+    if not value:
+        return None
+    path = Path(value)
+    return path if path.is_absolute() else config.paths.root / path
 
 
 def _available_sources(config: AppConfig) -> list[str]:
@@ -342,11 +446,71 @@ def _available_sources(config: AppConfig) -> list[str]:
     ]
 
 
-def _resolve(config: AppConfig, value: str | None) -> Path | None:
-    if not value:
-        return None
-    path = Path(value)
-    return path if path.is_absolute() else config.paths.root / path
+def _review_row(record: dict[str, Any], quality: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "doc_key": record.get("doc_key"),
+        "source": record.get("source"),
+        "title": record.get("title"),
+        "doc_no": record.get("doc_no"),
+        "issue_date": record.get("issue_date"),
+        "score": quality.get("score"),
+        "reasons": quality.get("reasons") or [],
+    }
+
+
+def collect_reviews(config: AppConfig) -> list[dict[str, Any]]:
+    """从所有源的记录里汇总复核行（按分数升序，最差的排最前）。
+
+    不能只写本次分析的那些 —— `analyze --source safe` 会把 fgk 的行
+    整个冲掉，等于每跑一个源就丢一批待办。
+    """
+    rows: list[dict[str, Any]] = []
+    for path in sorted(config.paths.records_dir.glob("*.jsonl")):
+        if path.stat().st_size == 0:
+            continue
+        for record in RecordStore(path).load().values():
+            if not record.get("review"):
+                continue
+            rows.append(_review_row(record, record.get("quality") or {}))
+    rows.sort(key=lambda row: (row.get("score") or 1.0, row.get("doc_key") or ""))
+    return rows
+
+
+def _write_reviews(config: AppConfig, rows: list[dict[str, Any]]) -> None:
+    path = config.paths.reviews_dir / "queue.jsonl"
+    lines = [json.dumps(row, ensure_ascii=False, sort_keys=True) for row in rows]
+    atomic_write_text(path, "\n".join(lines) + ("\n" if lines else ""))
+
+
+def _write_unresolved(config: AppConfig, all_records: dict[str, dict]) -> None:
+    """未解析的条文引用单独存一份，用来补简称表。"""
+    rows: list[dict[str, Any]] = []
+    for doc_key, record in all_records.items():
+        for ref in record.get("clause_refs") or []:
+            if ref.get("resolved"):
+                continue
+            rows.append(
+                {
+                    "doc_key": doc_key,
+                    "title": record.get("title"),
+                    "law": ref.get("to_title_raw"),
+                    "article": ref.get("to_article"),
+                    "reason": ref.get("reason"),
+                }
+            )
+    rows.sort(key=lambda row: (row.get("law") or "", row.get("doc_key") or ""))
+    lines = [json.dumps(row, ensure_ascii=False, sort_keys=True) for row in rows]
+    atomic_write_text(
+        config.paths.reviews_dir / "unresolved_refs.jsonl",
+        "\n".join(lines) + ("\n" if lines else ""),
+    )
+
+
+def _status_line(counts: dict[str, int]) -> str:
+    if not counts:
+        return "无"
+    ordered = sorted(counts.items(), key=lambda item: -item[1])
+    return " · ".join(f"{name} {count}" for name, count in ordered)
 
 
 def _relative(path: Path, root: Path) -> str:

@@ -1,34 +1,29 @@
-"""把结构化记录渲染成 Markdown 交付物。
+"""把记录渲染成交付的 Markdown 知识库。
 
-一份文档一个文件：
+一份文档一个文件，放在 knowledge-base/ 下：
 
-    data/md/{年}/{发布日期}_{文号}_{标题}.md
-
-外加一份总目录：
-
-    data/md/_catalog/documents.csv
+    knowledge-base/国家税务总局/法律/2024-12-25_中华人民共和国增值税法.md
 
 这个产物要同时满足三种消费者：
 
-  · 人 —— 打开就能读，不用回官网翻页面
+  · 人 —— 打开就能读，条文是标题，引用的法条是可点的链接
   · git —— 内容改一个字，diff 里就只多一行，便于审阅和追溯
-  · 程序 —— YAML front matter 可直接解析，不必再解析 HTML
+  · Agent —— YAML front matter 可解析；条文有稳定锚点 #art-12，
+             可以精确切块、可以沿着「引用/被引用」走关系图
 
-正文来自原始页面的重新解析（不是 JSONL 里的纯文本），
-所以表格、段落这些结构还在，能转成真正的 Markdown 表格。
+条文级双向索引的链接就写在这里：本文第 3 条引用《增值税法》第 22 条，
+两边文件各自都有一行指向对方的 #art-N，谁也不会漏。
 """
 
 from __future__ import annotations
 
-import csv
-import io
+import posixpath
 import re
 import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TextIO
-from urllib.parse import urlparse
+from typing import Any, TextIO
 
 import yaml
 
@@ -36,20 +31,28 @@ from .. import __version__
 from ..adapters import build_adapter
 from ..config import AppConfig
 from ..errors import TmfkbError
+from ..extract.articles import KIND_ARTICLE, KIND_CHAPTER, ArticleDoc, segment
+from ..extract.levels import LEVEL_OTHER, LEVEL_ORDER
 from ..extract.structure import KIND_HEADING, KIND_LIST_ITEM, KIND_TABLE, Block
-from ..store import RecordStore, atomic_write_text, utc_now_iso
+from ..status import BASIS_OFFICIAL, STATUS_VALID
+from ..store import RecordStore, atomic_write_text
 
-#: front matter 结构版本。将来字段改名时，靠它做迁移。
-MD_SCHEMA = 1
+#: front matter 结构版本。字段改名时靠它做迁移。
+MD_SCHEMA = 2
 
-#: 文件名最大字节数（不含 .md）。macOS/Linux 单个文件名上限 255 字节，
-#: 一个汉字占 3 字节，所以按字节算，不能按字符算。
+#: 文件名最大字节数（不含 .md）。macOS/Linux 单个文件名上限 255 字节。
 MAX_NAME_BYTES = 180
 
-#: 文号归一化后超过这个长度就压成「公告(2026)第9号」这种短形式
-MAX_DOCNO_CHARS = 24
+#: 站点目录名。以后加源在这里补一行（或让 adapter 自带 site_dir）。
+SITE_DIRS = {
+    "fgk": "国家税务总局",
+    "safe": "国家外汇管理局",
+}
 
-#: 关系类型 → 人话
+_ILLEGAL = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
+_WHITESPACE = re.compile(r"\s+")
+_ANCHOR = re.compile(r"^<a id=\"([^\"]+)\"></a>$")
+
 RELATION_LABELS = {
     "implements": "落实依据",
     "references": "引用",
@@ -58,144 +61,180 @@ RELATION_LABELS = {
     "same_doc": "同文异源",
 }
 
-_ILLEGAL = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
-_WHITESPACE = re.compile(r"\s+")
-
 
 @dataclass
 class RenderStats:
-    source_key: str
     records: int = 0
     rendered: int = 0
+    unchanged: int = 0
+    removed: int = 0
     skipped: int = 0
     failed: int = 0
-    orphan_md: int = 0
+    cited_links: int = 0
     elapsed_s: float = 0.0
-    catalog_path: Path | None = None
     failures: list[tuple[str, str]] = field(default_factory=list)
 
 
-def render_source(
+def render_all(
     config: AppConfig,
-    source_key: str,
     *,
-    limit: int | None = None,
+    sources: list[str] | None = None,
+    only_changed: bool = False,
     out: TextIO | None = None,
 ) -> RenderStats:
-    """把一个数据源的全部记录渲染成 Markdown。"""
+    """渲染全部（或指定源的）文档到 knowledge-base/。"""
     stream = out or sys.stdout
     started = time.monotonic()
 
-    source = config.source(source_key)
-    record_store = RecordStore(config.paths.records_dir / f"{source_key}.jsonl")
-    records = record_store.load()
+    records = _load_records(config, sources)
     if not records:
-        raise TmfkbError(
-            f"{source_key} 还没有任何记录。先跑：tmfkb crawl --source {source_key}"
-        )
+        raise TmfkbError("还没有任何记录。先跑：tmfkb crawl --source <key>")
 
-    adapter = build_adapter(source)  # 渲染不需要网络
-    md_root = config.paths.md_dir
-    stats = RenderStats(source_key=source_key, records=len(records))
+    adapters = {
+        source.key: build_adapter(source) for source in config.sources
+    }
 
-    print(f"{source.name}（{source.adapter}）· 记录 {len(records)} 条", file=stream)
+    stats = RenderStats(records=len(records))
+    paths = _assign_paths(config, records)
 
-    catalog_rows: list[dict] = []
-    generated: set[Path] = set()
-    used_names: set[Path] = set()
+    # 反向索引：谁引用了我。渲染每篇时都要查
+    cited_by: dict[str, list[dict[str, Any]]] = {}
+    for doc_key, record in records.items():
+        for ref in record.get("clause_refs") or []:
+            target = ref.get("to_key")
+            if not target or target not in records:
+                continue
+            cited_by.setdefault(target, []).append(
+                {
+                    "from": doc_key,
+                    "from_title": record.get("title") or "",
+                    "from_article": ref.get("from_article"),
+                    "article": ref.get("to_article"),
+                    "kind": ref.get("kind"),
+                    "quote": ref.get("quote") or "",
+                }
+            )
+
+    print(f"渲染 {len(records)} 篇 → {_relative(config.paths.kb_dir, config.paths.root)}", file=stream)
 
     for index, doc_key in enumerate(sorted(records), start=1):
-        if limit is not None and stats.rendered >= limit:
-            break
-
         record = records[doc_key]
-        raw_path = _resolve(config, record.get("raw_path"))
-        if raw_path is None or not raw_path.is_file():
-            stats.skipped += 1
-            print(
-                f"[{index:>3}] 跳过（原始页面缺失）{doc_key}",
-                file=stream,
-            )
-            continue
-
+        rel_path = paths[doc_key]
+        target = config.paths.kb_dir / rel_path
         try:
-            html = raw_path.read_text(encoding="utf-8")
-            blocks = adapter.body_blocks(html)
-            text = render_markdown(record, blocks)
+            blocks = _body_blocks(config, adapters, record)
+            text = render_markdown(
+                record,
+                blocks,
+                rel_path=rel_path,
+                paths=paths,
+                cites=_outgoing(record),
+                cited_by=cited_by.get(doc_key, []),
+            )
         except Exception as exc:  # noqa: BLE001 —— 单篇失败不该中断整批
             stats.failed += 1
             stats.failures.append((doc_key, f"{type(exc).__name__}: {exc}"))
-            print(f"[{index:>3}] 失败：{doc_key} — {exc}", file=stream)
+            print(f"[{index:>4}] 失败：{doc_key} — {exc}", file=stream)
             continue
 
-        year = (record.get("issue_date") or "")[:4] or "unknown"
-        target_dir = md_root / year
-        filename = _unique_name(build_filename(record), used_names, record)
-        target = target_dir / filename
-        # 跨源同名：总局和上海会各挂同一份文件，年份/日期/文号/标题全都一样，
-        # 于是文件名撞车，后渲染的直接覆盖先渲染的（实测撞了 80 个）。
-        # 磁盘上已有同名文件且 doc_key 不是本篇 → 补 doc_id 区分。
-        if target.exists():
-            owner = _front_matter_doc_key(target)
-            if owner and owner != record.get("doc_key"):
-                filename = _unique_name(
-                    _append_doc_id(filename, record), used_names, record
-                )
-                target = target_dir / filename
+        if target.is_file() and target.read_text(encoding="utf-8") == text:
+            stats.unchanged += 1
+            record["md_path"] = rel_path
+            continue
+
         atomic_write_text(target, text)
-
-        used_names.add(target)
-        generated.add(target)
         stats.rendered += 1
+        stats.cited_links += len(_outgoing(record)) + len(cited_by.get(doc_key, []))
+        record["md_path"] = rel_path
+        print(f"[{index:>4}] {rel_path}", file=stream)
 
-        md_path = _relative(target, config.paths.root)
-        record["md_path"] = md_path  # 写回记录，检索结果才能指到 MD 文件
-        catalog_rows.append(_catalog_row(record, md_path))
-        print(
-            f"[{index:>3}] {filename}  ({len(text.splitlines())} 行)",
-            file=stream,
-        )
-
-    # 把 md_path 写回 JSONL：检索时可以直接给出「去哪看原文」。
-    # RecordStore 会跳过内容未变的记录，所以重复 render 不会产生无谓改动。
-    if stats.rendered:
-        record_store.upsert(records.values())
-
-    # 目录索引：从**所有**数据源的记录重建，否则渲染第二个源会把第一个源的行冲掉
-    catalog_path = md_root / "_catalog" / "documents.csv"
-    all_records = _load_all_records(config)
-    _write_catalog(catalog_path, [_catalog_row(r, r.get("md_path") or "") for _, r in sorted(all_records.items())])
-
-    stats.orphan_md = _count_orphans(md_root, all_records, config.paths.root)
-    stats.catalog_path = catalog_path
+    _sync_md_paths(config, records)
+    stats.removed = _remove_stale(config, set(paths.values()))
     stats.elapsed_s = time.monotonic() - started
 
     print(file=stream)
     print(
-        f"完成：生成 {stats.rendered} · 跳过 {stats.skipped} · 失败 {stats.failed} · "
-        f"用时 {stats.elapsed_s:.1f}s",
+        f"完成：写入 {stats.rendered} · 未变 {stats.unchanged} · "
+        f"清理旧文件 {stats.removed} · 失败 {stats.failed} · "
+        f"条文链接 {stats.cited_links} 条 · 用时 {stats.elapsed_s:.1f}s",
         file=stream,
     )
-    print(f"目录：{_relative(catalog_path, config.paths.root)}", file=stream)
-    if stats.orphan_md:
-        print(
-            f"提示：md/ 下还有 {stats.orphan_md} 个本次未生成的 .md 文件"
-            "（旧记录或已改名，确认后手动清理）",
-            file=stream,
-        )
-    for doc_key, reason in stats.failures:
+    for doc_key, reason in stats.failures[:20]:
         print(f"  失败明细：{doc_key} — {reason}", file=stream)
-
     return stats
+
+
+# ── 路径 ─────────────────────────────────────────────────────
+
+
+def relative_md_path(record: dict[str, Any], *, suffix: str = "") -> str:
+    source_key = record.get("source") or ""
+    site = SITE_DIRS.get(source_key, source_key or "其他来源")
+    level = record.get("level") or LEVEL_OTHER
+    if level not in LEVEL_ORDER:
+        level = LEVEL_OTHER
+    return f"{site}/{level}/{build_filename(record, suffix=suffix)}"
+
+
+def _assign_paths(
+    config: AppConfig, records: dict[str, dict[str, Any]]
+) -> dict[str, str]:
+    """给每篇算出唯一路径。重名时后摄到的补 doc_id（按 doc_key 排序，结果稳定）。"""
+    assigned: dict[str, str] = {}
+    used: set[str] = set()
+    for doc_key in sorted(records):
+        record = records[doc_key]
+        candidate = relative_md_path(record)
+        if candidate in used:
+            doc_id = record.get("doc_id") or doc_key.split("/")[-1]
+            candidate = relative_md_path(record, suffix=f"_{doc_id}")
+        used.add(candidate)
+        assigned[doc_key] = candidate
+    return assigned
+
+
+def build_filename(record: dict[str, Any], *, suffix: str = "") -> str:
+    """{发布日期}_{标题}.md。文件名只求可读、唯一、跨平台安全。"""
+    date = record.get("issue_date") or "无日期"
+    title = record.get("title") or "无标题"
+    stem = f"{date}_{title}{suffix}"
+    stem = _ILLEGAL.sub("", stem)
+    stem = _WHITESPACE.sub("", stem).strip("._")
+
+    if len(stem.encode("utf-8")) > MAX_NAME_BYTES:
+        doc_id = (record.get("doc_id") or "").strip()
+        tail = f"_{doc_id}" if doc_id and not stem.endswith(doc_id) else ""
+        budget = MAX_NAME_BYTES - len(tail.encode("utf-8"))
+        stem = _truncate_bytes(stem, budget) + tail
+
+    return stem + ".md"
+
+
+def _truncate_bytes(text: str, limit: int) -> str:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= limit:
+        return text
+    return encoded[:limit].decode("utf-8", errors="ignore")
 
 
 # ── 渲染 ─────────────────────────────────────────────────────
 
 
-def render_markdown(record: dict, blocks: list[Block]) -> str:
+def render_markdown(
+    record: dict[str, Any],
+    blocks: list[Block],
+    *,
+    rel_path: str,
+    paths: dict[str, str],
+    cites: list[dict[str, Any]] | None = None,
+    cited_by: list[dict[str, Any]] | None = None,
+) -> str:
     """把一条记录渲染成完整的 Markdown 文本。纯函数，便于测试。"""
+    cites = cites or []
+    cited_by = cited_by or []
+
     lines: list[str] = []
-    lines.extend(_front_matter(record))
+    lines.extend(_front_matter(record, rel_path, cites, cited_by))
 
     title = (record.get("title") or "（无标题）").strip()
     lines.append(f"# {title}")
@@ -203,121 +242,326 @@ def render_markdown(record: dict, blocks: list[Block]) -> str:
 
     summary = (record.get("summary") or "").strip()
     if summary:
-        lines.append(f"> 摘要：{summary}")
+        lines.append(f"> {summary}")
         lines.append("")
 
-    body_blocks = blocks
-    # 正文第一块常常就是标题，重复一遍没必要（不论它是标题还是段落）
-    if body_blocks and body_blocks[0].text.strip() == title:
-        body_blocks = body_blocks[1:]
+    lines.extend(_status_line(record))
 
-    lines.extend(_render_blocks(body_blocks))
+    artdoc = segment(blocks)
+    lines.extend(_render_body(artdoc, cites, cited_by, rel_path, paths))
 
-    attachments = record.get("attachments") or []
-    if attachments:
-        lines.append("## 附件")
-        lines.append("")
-        for item in attachments:
-            name = item.get("name") or item.get("url", "")
-            ext = item.get("ext", "")
-            suffix = f"（{ext}）" if ext else ""
-            lines.append(f"- [{name}]({item.get('url', '')}){suffix}")
-        lines.append("")
-
-    relations = record.get("relations") or []
-    if relations:
-        lines.append("## 相关文件")
-        lines.append("")
-        for rel in relations:
-            label = RELATION_LABELS.get(rel.get("type"), rel.get("type"))
-            lines.append(
-                f"- **{label}**：{rel.get('to_title')}"
-                f"（`{rel.get('to_key')}`，置信度 {rel.get('confidence')}）"
-            )
-        lines.append("")
-
-    review_reasons = (record.get("quality") or {}).get("reasons") or []
-    if record.get("review") and review_reasons:
-        lines.append("## 复核提示")
-        lines.append("")
-        lines.append(f"- 质量分 {(record.get('quality') or {}).get('score')}")
-        for reason in review_reasons:
-            lines.append(f"- {reason}")
-        lines.append("")
-
-    warnings = record.get("warnings") or []
-    if warnings:
-        lines.append("## 抽取说明")
-        lines.append("")
-        for warning in warnings:
-            lines.append(f"- {warning}")
-        lines.append("")
+    lines.extend(_render_cites(cites, rel_path, paths, cited=False))
+    lines.extend(_render_cites(cited_by, rel_path, paths, cited=True))
+    lines.extend(_render_changes(record))
+    lines.extend(_render_attachments(record))
+    lines.extend(_render_notes(record))
 
     url = record.get("url", "")
     lines.append("---")
     lines.append("")
     lines.append(
-        f"> 本文档由 tmfkb 从官方页面自动转换，正文未经编辑。"
+        f"> 本文档由 tmfkb 从官方页面自动转换，正文未经人工编辑。"
         f"原始页面：[{url}]({url})"
     )
-    lines.append(f"> 抓取时间 {record.get('fetched_at', '')} · 生成工具 tmfkb {__version__}")
+    lines.append(
+        f"> 抓取时间 {record.get('fetched_at', '')} · 生成工具 tmfkb {__version__} · "
+        f"字段版本 {MD_SCHEMA}"
+    )
     lines.append("")
 
     return "\n".join(lines)
 
 
-def _front_matter(record: dict) -> list[str]:
-    meta = {
+def _status_line(record: dict[str, Any]) -> list[str]:
+    status = record.get("status") or ""
+    if not status:
+        return []
+    basis = record.get("status_basis") or ""
+    as_of = record.get("status_as_of") or ""
+    parts = [f"**状态**：{status}"]
+    if basis:
+        parts.append(f"（{basis}，截至 {as_of}）")
+    if record.get("level"):
+        parts.append(f" · **层级**：{record['level']}")
+    if record.get("doc_no"):
+        parts.append(f" · **文号**：{record['doc_no']}")
+    if record.get("effective_date"):
+        parts.append(f" · **生效**：{record['effective_date']}")
+    if record.get("expire_date"):
+        parts.append(f" · **失效**：{record['expire_date']}")
+    return [" ".join(parts), ""]
+
+
+def _render_body(
+    artdoc: ArticleDoc,
+    cites: list[dict[str, Any]],
+    cited_by: list[dict[str, Any]],
+    rel_path: str,
+    paths: dict[str, str],
+) -> list[str]:
+    lines: list[str] = []
+
+    if not artdoc.has_structure:
+        blocks = [block for section in artdoc.sections for block in section.blocks]
+        lines.extend(_render_blocks(blocks))
+        return lines
+
+    lines.append("## 正文")
+    lines.append("")
+
+    for section in artdoc.sections:
+        if section.kind == KIND_CHAPTER:
+            lines.append(f'<a id="{section.anchor}"></a>')
+            lines.append(f"## {section.label}")
+            lines.append("")
+            continue
+
+        if section.kind == KIND_ARTICLE:
+            lines.append(f'<a id="{section.anchor}"></a>')
+            lines.append(f"#### {section.label}")
+            lines.append("")
+
+        lines.extend(_render_blocks(list(section.blocks)))
+
+        if section.kind == KIND_ARTICLE:
+            refs = _article_refs(section.number, cites, cited_by, rel_path, paths)
+            if refs:
+                lines.append(f"> {refs}")
+                lines.append("")
+
+    return lines
+
+
+def _article_refs(
+    number: int | None,
+    cites: list[dict[str, Any]],
+    cited_by: list[dict[str, Any]],
+    rel_path: str,
+    paths: dict[str, str],
+) -> str:
+    if number is None:
+        return ""
+    outgoing = [ref for ref in cites if ref.get("from_article") == number]
+    incoming = [ref for ref in cited_by if ref.get("article") == number]
+    parts: list[str] = []
+    if outgoing:
+        links = "；".join(_ref_link(ref, rel_path, paths, cited=False) for ref in outgoing)
+        parts.append(f"**引用**：{links}")
+    if incoming:
+        links = "；".join(_ref_link(ref, rel_path, paths, cited=True) for ref in incoming)
+        parts.append(f"**被引用**：{links}")
+    return " · ".join(parts)
+
+
+def _ref_link(
+    ref: dict[str, Any], rel_path: str, paths: dict[str, str], *, cited: bool
+) -> str:
+    if cited:
+        target_key = ref.get("from")
+        title = ref.get("from_title") or target_key
+        article = ref.get("from_article")
+    else:
+        target_key = ref.get("to")
+        title = ref.get("to_title") or target_key
+        article = ref.get("article")
+
+    target_path = paths.get(target_key or "")
+    label = f"《{title}》第{article}条" if article else f"《{title}》"
+    if not target_path:
+        return label
+    href = _relative_link(rel_path, target_path) + (f"#art-{article}" if article else "")
+    return f"[{label}]({href})"
+
+
+def _render_cites(
+    refs: list[dict[str, Any]],
+    rel_path: str,
+    paths: dict[str, str],
+    *,
+    cited: bool,
+) -> list[str]:
+    if not refs:
+        return []
+    heading = "## 被其他文件引用" if cited else "## 本文引用条文"
+    lines = [heading, "", "| 出处条文 | 对方文件 | 对方条文 | 类型 | 原文 |", "| --- | --- | --- | --- | --- |"]
+    for ref in refs:
+        if cited:
+            own_article = ref.get("article")
+            other = ref.get("from_title") or ref.get("from")
+            other_article = ref.get("from_article")
+        else:
+            own_article = ref.get("from_article")
+            other = ref.get("to_title") or ref.get("to")
+            other_article = ref.get("article")
+        link = _ref_link(ref, rel_path, paths, cited=cited)
+        lines.append(
+            "| "
+            + " | ".join(
+                [
+                    _cell(f"第{own_article}条" if own_article else "全文"),
+                    _cell(link),
+                    _cell(f"第{other_article}条" if other_article else "-"),
+                    _cell(ref.get("kind") or ""),
+                    _cell(_shorten(ref.get("quote") or "", 80)),
+                ]
+            )
+            + " |"
+        )
+    lines.append("")
+    return lines
+
+
+def _render_changes(record: dict[str, Any]) -> list[str]:
+    changes = record.get("changes") or []
+    notes = (record.get("notes") or "").strip()
+    if not changes and not notes:
+        return []
+
+    lines = ["## 变更沿革", ""]
+    if changes:
+        lines.append("| 日期 | 事件 | 依据文件 | 原文 |")
+        lines.append("| --- | --- | --- | --- |")
+        for change in changes:
+            by = change.get("by") or ""
+            title = change.get("by_title") or by
+            lines.append(
+                "| "
+                + " | ".join(
+                    [
+                        _cell(change.get("date") or "-"),
+                        _cell(change.get("event") or ""),
+                        _cell(f"《{title}》" if title else "-"),
+                        _cell(_shorten(change.get("evidence") or "", 80)),
+                    ]
+                )
+                + " |"
+            )
+        lines.append("")
+    if notes:
+        lines.append(f"> 官方注释：{notes}")
+        lines.append("")
+    return lines
+
+
+def _render_attachments(record: dict[str, Any]) -> list[str]:
+    attachments = record.get("attachments") or []
+    if not attachments:
+        return []
+    lines = ["## 附件", ""]
+    for item in attachments:
+        name = item.get("name") or item.get("url", "")
+        ext = item.get("ext", "")
+        suffix = f"（{ext}）" if ext else ""
+        lines.append(f"- [{name}]({item.get('url', '')}){suffix}")
+    lines.append("")
+    return lines
+
+
+def _render_notes(record: dict[str, Any]) -> list[str]:
+    warnings = list(record.get("warnings") or [])
+    reasons = (record.get("quality") or {}).get("reasons") or []
+    if not warnings and not (record.get("review") and reasons):
+        return []
+    lines = ["## 抽取说明", ""]
+    for warning in warnings:
+        lines.append(f"- {warning}")
+    if record.get("review") and reasons:
+        lines.append(f"- 质量分 {(record.get('quality') or {}).get('score')}，请人工复核")
+        for reason in reasons:
+            lines.append(f"- {reason}")
+    lines.append("")
+    return lines
+
+
+def _front_matter(
+    record: dict[str, Any],
+    rel_path: str,
+    cites: list[dict[str, Any]],
+    cited_by: list[dict[str, Any]],
+) -> list[str]:
+    meta: dict[str, Any] = {
         "md_schema": MD_SCHEMA,
-        "doc_key": record.get("doc_key"),
-        "doc_id": record.get("doc_id"),
+        "id": record.get("doc_key"),
         "title": record.get("title"),
-        "doc_no": record.get("doc_no"),
-        "doc_no_norm": record.get("doc_no_norm"),
-        "issue_date": record.get("issue_date"),
-        "year": (record.get("issue_date") or "")[:4] or None,
-        "issuing_orgs": record.get("orgs") or [],
-        "category": record.get("category"),
-        "effect_status": record.get("status"),
-        "doc_type": record.get("doc_type"),
-        "effective_date": record.get("effective_date"),
-        "keywords": record.get("keywords") or [],
-        "summary": record.get("summary") or None,
-        "quality": (record.get("quality") or {}).get("score"),
-        "review": bool(record.get("review")),
-        "relations": [
-            {
-                "type": rel.get("type"),
-                "to_key": rel.get("to_key"),
-                "to_title": rel.get("to_title"),
-                "confidence": rel.get("confidence"),
-            }
-            for rel in record.get("relations") or []
-        ],
-        "index_no": record.get("index_no"),
+        "source": _source_name(record),
         "source_key": record.get("source"),
-        "source_host": urlparse(record.get("url", "")).hostname,
         "source_url": record.get("url"),
         "fetched_at": record.get("fetched_at"),
+        "status": record.get("status"),
+        "status_basis": record.get("status_basis"),
+        "status_as_of": record.get("status_as_of"),
+        "level": record.get("level"),
+        "level_basis": record.get("level_basis"),
+        "doc_type": record.get("doc_type"),
+        "doc_no": record.get("doc_no"),
+        "doc_no_norm": record.get("doc_no_norm"),
+        "issuing_orgs": record.get("orgs") or [],
+        "issue_date": record.get("issue_date"),
+        "effective_date": record.get("effective_date"),
+        "expire_date": record.get("expire_date"),
+        "repealed_by": record.get("repealed_by"),
+        "amended_by": record.get("amended_by") or [],
+        "tax_types": record.get("tax_types") or [],
+        "region": "全国",
+        "summary": record.get("summary") or None,
+        "article_count": record.get("article_count") or 0,
+        "attachments": [
+            {"name": item.get("name"), "url": item.get("url"), "ext": item.get("ext")}
+            for item in record.get("attachments") or []
+        ],
+        "cites": [_compact_ref(ref, cited=False) for ref in cites],
+        "cited_by": [_compact_ref(ref, cited=True) for ref in cited_by],
+        "changes": [
+            {
+                "date": change.get("date"),
+                "event": change.get("event"),
+                "by": change.get("by"),
+                "by_title": change.get("by_title"),
+            }
+            for change in record.get("changes") or []
+        ],
+        "md_path": rel_path,
         "content_sha256": record.get("content_sha256"),
         "body_chars": record.get("body_chars"),
-        "attachments": [
-            {"name": a.get("name"), "url": a.get("url"), "ext": a.get("ext")}
-            for a in record.get("attachments") or []
-        ],
+        "quality": (record.get("quality") or {}).get("score"),
+        "review": bool(record.get("review")),
         "warnings": record.get("warnings") or [],
     }
     dumped = yaml.safe_dump(
-        meta, allow_unicode=True, sort_keys=False, default_flow_style=False
+        meta, allow_unicode=True, sort_keys=False, default_flow_style=False, width=200
     )
     return ["---", dumped.rstrip("\n"), "---", ""]
+
+
+def _compact_ref(ref: dict[str, Any], *, cited: bool) -> dict[str, Any]:
+    if cited:
+        return {
+            "from": ref.get("from"),
+            "from_title": ref.get("from_title"),
+            "from_article": ref.get("from_article"),
+            "article": ref.get("article"),
+            "kind": ref.get("kind"),
+            "quote": _shorten(ref.get("quote") or "", 120),
+        }
+    return {
+        "to": ref.get("to"),
+        "to_title": ref.get("to_title"),
+        "article": ref.get("article"),
+        "from_article": ref.get("from_article"),
+        "kind": ref.get("kind"),
+        "quote": _shorten(ref.get("quote") or "", 120),
+    }
+
+
+def _source_name(record: dict[str, Any]) -> str:
+    return SITE_DIRS.get(record.get("source") or "", record.get("source") or "")
 
 
 def _render_blocks(blocks: list[Block]) -> list[str]:
     lines: list[str] = []
     for block in blocks:
         if block.kind == KIND_HEADING:
-            level = max(2, min(block.level + 1, 6))  # 一级标题留给文档标题
+            level = max(3, min(block.level + 2, 6))
             lines.append(f"{'#' * level} {block.text}")
         elif block.kind == KIND_LIST_ITEM:
             lines.append(f"- {block.text}")
@@ -348,158 +592,95 @@ def _cell(value: str) -> str:
     return text or " "
 
 
-# ── 文件名 ───────────────────────────────────────────────────
+def _shorten(text: str, limit: int) -> str:
+    text = (text or "").strip()
+    return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
-def build_filename(record: dict) -> str:
-    """{日期}_{文号}_{标题}.md，去掉非法字符并按字节截断。
+def _outgoing(record: dict[str, Any]) -> list[dict[str, Any]]:
+    """把记录里的 clause_refs 转成渲染用的形状。
 
-    文件名要能一眼看出是哪份文件，所以文号优先；但多部委联合公告的
-    文号归一化后有四十多个字（「中国人民银行工业和信息化部……公告(2026)第9号」），
-    直接塞进文件名会又长又认不出，这时压成「公告(2026)第9号」。
+    记录里存的是 to_key/to_article（贴数据库列名），渲染层对外用
+    to/article（贴 front matter 字段名），在这里转一次，免得两处混用。
     """
-    date = record.get("issue_date") or "日期不明"
-    doc_no = _short_doc_no(record.get("doc_no_norm") or "无文号")
-    title = record.get("title") or "无标题"
-    stem = f"{date}_{doc_no}_{title}"
-    stem = _ILLEGAL.sub("", stem)
-    stem = _WHITESPACE.sub("", stem)
-
-    if len(stem.encode("utf-8")) > MAX_NAME_BYTES:
-        # 超长标题截断后，两条不同的文件可能撞成同一个名字
-        # （实测：总局和上海各有一份「…公告第1048号」，标题前 180 字节完全相同）。
-        # 截断时补上 doc_id 区分，代价是名字长一点，换来的是不丢文件。
-        doc_id = (record.get("doc_id") or "").strip()
-        suffix = f"_{doc_id}" if doc_id else ""
-        budget = MAX_NAME_BYTES - len(suffix.encode("utf-8"))
-        stem = _truncate_bytes(stem, budget) + suffix
-
-    return stem + ".md"
-
-
-def _short_doc_no(doc_no: str) -> str:
-    if len(doc_no) <= MAX_DOCNO_CHARS:
-        return doc_no
-    match = re.search(r"(公告|令)\(\d{4}\)第\d+号$", doc_no)
-    if match:
-        return match.group(0)
-    return doc_no[-MAX_DOCNO_CHARS:]
-
-
-def _truncate_bytes(text: str, limit: int) -> str:
-    """按 UTF-8 字节数截断，不切坏汉字。"""
-    encoded = text.encode("utf-8")
-    if len(encoded) <= limit:
-        return text
-    return encoded[:limit].decode("utf-8", errors="ignore")
-
-
-def _front_matter_doc_key(path: Path, *, peek: int = 2048) -> str | None:
-    """只读文件开头一小段，取出 front matter 里的 doc_key。"""
-    try:
-        head = path.read_text(encoding="utf-8")[:peek]
-    except (OSError, UnicodeDecodeError):
-        return None
-    match = re.search(r"^doc_key:\s*(\S+)\s*$", head, re.M)
-    return match.group(1) if match else None
-
-
-def _append_doc_id(filename: str, record: dict) -> str:
-    doc_id = record.get("doc_id") or record.get("doc_key", "").split("/")[-1]
-    stem = filename[:-3] if filename.endswith(".md") else filename
-    return f"{stem}_{doc_id}.md" if doc_id else filename
-
-
-def _unique_name(filename: str, used: set[Path], record: dict) -> str:
-    """同一批次内重名时补 doc_id 区分（不同文档可能同名同日无文号）。"""
-    if filename not in {path.name for path in used}:
-        return filename
-    stem = filename[:-3]
-    doc_id = record.get("doc_id") or record.get("doc_key", "").split("/")[-1]
-    return f"{stem}_{doc_id}.md"
-
-
-# ── 目录索引 ─────────────────────────────────────────────────
-
-
-CATALOG_COLUMNS = (
-    "doc_key",
-    "issue_date",
-    "year",
-    "doc_no",
-    "doc_no_norm",
-    "title",
-    "source_key",
-    "md_path",
-    "attachments",
-    "body_chars",
-    "effect_status",
-    "doc_type",
-    "effective_date",
-    "quality",
-    "warnings",
-)
-
-
-def _catalog_row(record: dict, md_path: str) -> dict:
-    return {
-        "doc_key": record.get("doc_key", ""),
-        "issue_date": record.get("issue_date") or "",
-        "year": (record.get("issue_date") or "")[:4],
-        "doc_no": record.get("doc_no") or "",
-        "doc_no_norm": record.get("doc_no_norm") or "",
-        "title": record.get("title") or "",
-        "source_key": record.get("source") or "",
-        "md_path": md_path,
-        "attachments": len(record.get("attachments") or []),
-        "body_chars": record.get("body_chars") or 0,
-        "effect_status": record.get("status") or "",
-        "doc_type": record.get("doc_type") or "",
-        "effective_date": record.get("effective_date") or "",
-        "quality": (record.get("quality") or {}).get("score") or "",
-        "warnings": "；".join(record.get("warnings") or []),
-    }
-
-
-def _write_catalog(path: Path, rows: list[dict]) -> None:
-    # utf-8-sig：带 BOM，Excel 双击打开中文不乱码
-    buffer = io.StringIO()
-    writer = csv.DictWriter(buffer, fieldnames=CATALOG_COLUMNS, lineterminator="\n")
-    writer.writeheader()
-    for row in rows:
-        writer.writerow(row)
-    atomic_write_text(path, buffer.getvalue())
-
-
-def _load_all_records(config: AppConfig) -> dict[str, dict]:
-    """所有数据源的记录合并成一份（按 doc_key），用于生成全局目录。"""
-    merged: dict[str, dict] = {}
-    for path in sorted(config.paths.records_dir.glob("*.jsonl")):
-        merged.update(RecordStore(path).load())
-    return merged
-
-
-def _count_orphans(
-    md_root: Path, all_records: dict[str, dict], root: Path
-) -> int:
-    """md/ 里存在、但没有任何记录指向的文件数（多为旧版本遗留）。"""
-    if not md_root.is_dir():
-        return 0
-    referenced = {
-        (root / record["md_path"]).resolve()
-        for record in all_records.values()
-        if record.get("md_path")
-    }
-    count = 0
-    for path in md_root.rglob("*.md"):
-        if "_catalog" in path.parts:
+    out: list[dict[str, Any]] = []
+    for ref in record.get("clause_refs") or []:
+        if not ref.get("resolved"):
             continue
-        if path.resolve() not in referenced:
-            count += 1
-    return count
+        out.append(
+            {
+                "to": ref.get("to_key"),
+                "to_title": ref.get("to_title"),
+                "article": ref.get("to_article"),
+                "from_article": ref.get("from_article"),
+                "kind": ref.get("kind"),
+                "quote": ref.get("quote"),
+            }
+        )
+    return out
 
 
-# ── 小工具 ───────────────────────────────────────────────────
+# ── 读记录 ───────────────────────────────────────────────────
+
+
+def _load_records(
+    config: AppConfig, sources: list[str] | None
+) -> dict[str, dict[str, Any]]:
+    records: dict[str, dict[str, Any]] = {}
+    keys = sources or [
+        path.stem for path in sorted(config.paths.records_dir.glob("*.jsonl"))
+    ]
+    for key in keys:
+        path = config.paths.records_dir / f"{key}.jsonl"
+        if not path.is_file():
+            continue
+        records.update(RecordStore(path).load())
+    return records
+
+
+def _body_blocks(
+    config: AppConfig, adapters: dict[str, Any], record: dict[str, Any]
+) -> list[Block]:
+    adapter = adapters.get(record.get("source") or "")
+    if adapter is None:
+        raise TmfkbError(f"未知数据源：{record.get('source')}")
+    detail = _resolve(config, record.get("detail_path"))
+    if detail is not None and detail.is_file():
+        return adapter.detail_blocks(detail.read_text(encoding="utf-8"))
+    raw = _resolve(config, record.get("raw_path"))
+    if raw is None or not raw.is_file():
+        raise FileNotFoundError(f"原始页面缺失：{record.get('raw_path')}")
+    return adapter.body_blocks(raw.read_text(encoding="utf-8"))
+
+
+def _sync_md_paths(config: AppConfig, records: dict[str, dict[str, Any]]) -> None:
+    by_source: dict[str, list[dict[str, Any]]] = {}
+    for record in records.values():
+        by_source.setdefault(record.get("source") or "", []).append(record)
+    for source_key, items in by_source.items():
+        path = config.paths.records_dir / f"{source_key}.jsonl"
+        if path.is_file():
+            RecordStore(path).upsert(items)
+
+
+def _remove_stale(config: AppConfig, keep: set[str]) -> int:
+    """删掉 knowledge-base 里已不再对应任何记录的文件（改名/下架的残留）。"""
+    root = config.paths.kb_dir
+    if not root.is_dir():
+        return 0
+    removed = 0
+    for path in root.rglob("*.md"):
+        rel = path.relative_to(root).as_posix()
+        if rel == "README.md" or rel.startswith("索引/"):
+            continue
+        if rel not in keep:
+            path.unlink()
+            removed += 1
+    return removed
+
+
+def _relative_link(from_path: str, to_path: str) -> str:
+    return posixpath.relpath(to_path, posixpath.dirname(from_path) or ".")
 
 
 def _resolve(config: AppConfig, value: str | None) -> Path | None:

@@ -1,18 +1,16 @@
 """适配器基类：把「某个站点怎么抓」和「抓下来怎么存」隔开。
 
-一个适配器做三件事：
+一个适配器做四件事：
 
-  iter_items()     从列表页/列表接口吐出条目（网址、标题、日期）
-  load_document()  把一条条目变成「可落盘的原始文本」
-  parse_detail()   把那份原始文本解析成 ParsedDoc
+  iter_items()          从列表页/列表接口吐出条目（网址、标题、日期）
+  load_document()       列表阶段能拿到的原始文本（可能只有元数据）
+  parse_detail()        把列表文本解析成元数据（标题、文号、日期、附件）
+  parse_detail_page()   详情页 HTML → 正文块 + 官方效力状态 + 官方注释
 
-关键在 load_document：**默认是抓详情页 HTML，但可以覆盖**。
-总局政策法规库的检索接口在列表阶段就把全文和附件一起返回了，
-一条 JSON 就是一份完整档案 —— 强行再抓 5000 次详情页，
-既慢 2.7 小时，又是纯纯的无用请求。
-
-所以「原始文本」不一定是 HTML：总局源存的是 JSON，上海和外汇局存的是 HTML。
-谁存的谁负责解析，parse_detail 收到的一定是自己能读懂的格式。
+为什么分两级：总局的检索接口一次就给出元数据，但**正文会被截断**
+（实测 81 篇停在 500 字），而且不提供「现行有效/已废止」；这些只有
+详情页才有。外汇局正好相反，列表页只有标题和日期，正文本来就得抓详情。
+所以「要不要再抓一次详情页」由 wants_detail() 决定，而不是写死在流程里。
 """
 
 from __future__ import annotations
@@ -50,6 +48,17 @@ class Attachment:
 
 
 @dataclass(frozen=True)
+class DetailPage:
+    """详情页解析结果：正文 + 官方给出的效力信息。"""
+
+    body_blocks: list[Block]
+    status: str | None = None
+    #: 官方注释。总局用来写「全文废止。参见：《…公告》（…2023年第8号）」
+    notes: str = ""
+    warnings: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class ParsedDoc:
     """详情页解析出来的字段。
 
@@ -84,6 +93,9 @@ class Adapter(ABC):
     #: 原始文件的扩展名（存 HTML 还是 JSON）
     raw_suffix: str = ".html"
 
+    #: 详情页另存一份时的扩展名
+    detail_suffix: str = ".detail.html"
+
     def __init__(
         self,
         source: SourceConfig,
@@ -100,6 +112,8 @@ class Adapter(ABC):
         self.refresh = refresh
         #: iter_items 实际读到的页数（可能小于请求页数：翻到末页就停了）
         self.pages_read = 0
+        #: 只强制重取列表页、不动详情页缓存（每周更新用）
+        self.refresh_lists = False
 
     # ── 列表 ───────────────────────────────────────────────
     @abstractmethod
@@ -112,7 +126,7 @@ class Adapter(ABC):
         列表页也缓存，`--offline` 才是真的「一个包都不发」。
         `fetch` 用于 POST 型接口（缓存键和请求体对不上时由适配器提供）。
         """
-        if self.store is not None and not self.refresh:
+        if self.store is not None and not self.refresh and not self.refresh_lists:
             cached = self.store.load_list(self.source.key, url)
             if cached is not None:
                 return cached
@@ -162,4 +176,23 @@ class Adapter(ABC):
 
     @abstractmethod
     def body_blocks(self, raw: str) -> list[Block]:
-        """把正文拆成块，供 Markdown 渲染使用。"""
+        """把列表阶段存的原始文本拆成块（详情页缺失时的退路）。"""
+
+    # ── 详情页（可选）──────────────────────────────────────
+    def wants_detail(self) -> bool:
+        """是否必须额外抓一次详情页。默认不需要。"""
+        return False
+
+    def load_detail(self, item: ListItem) -> str:
+        """抓详情页原始 HTML。"""
+        return self._get(item.url)
+
+    def parse_detail_page(
+        self, raw: str, *, item: ListItem | None = None
+    ) -> DetailPage:
+        """解析详情页。只有 wants_detail() 为真的适配器需要实现。"""
+        raise TmfkbError(f"适配器 {self.key} 不支持详情页解析")
+
+    def detail_blocks(self, raw: str) -> list[Block]:
+        """详情页原始文本 → 块。默认与列表文本同一套解析。"""
+        return self.body_blocks(raw)

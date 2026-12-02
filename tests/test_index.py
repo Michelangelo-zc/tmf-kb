@@ -16,7 +16,7 @@ def run_index(config, **kwargs):
     return index_source(config, "safe", out=io.StringIO(), **kwargs)
 
 
-def test_index_writes_documents_and_fts(crawled_project):
+def test_index_writes_documents(crawled_project):
     config = crawled_project
     stats = run_index(config)
 
@@ -27,13 +27,17 @@ def test_index_writes_documents_and_fts(crawled_project):
     conn = connect(config.paths.db_path)
     try:
         assert conn.execute("SELECT COUNT(*) FROM document").fetchone()[0] == 2
-        assert conn.execute("SELECT COUNT(*) FROM document_fts").fetchone()[0] == 2
         row = conn.execute(
-            "SELECT title, doc_no, year, body FROM document WHERE doc_key = 'safe/27781'"
+            "SELECT title, doc_no, year, body_chars, md_path "
+            "FROM document WHERE doc_key = 'safe/27781'"
         ).fetchone()
+        assert "跨境资金集中运营" in row["title"]
         assert row["doc_no"] == "银发〔2026〕163号"
         assert row["year"] == "2026"
-        assert "跨境资金集中运营" in row["body"]
+        # 正文不入库，但字数要留作统计
+        assert row["body_chars"] > 0
+        # 还没跑 render，MD 路径为空
+        assert row["md_path"] is None
     finally:
         conn.close()
 
@@ -75,15 +79,60 @@ def test_index_rebuild_reprocesses(crawled_project):
     assert stats.total_docs == 2
 
 
-def test_index_skips_missing_raw(crawled_project):
+def test_index_stores_clause_refs(crawled_project):
+    """条文级引用要落到 clause_ref，未解析的也要保留原文书名。"""
+    from tmfkb.store import RecordStore
+
     config = crawled_project
-    raw = config.paths.raw_dir / "safe" / "2026" / "0929" / "27935.html"
-    raw.unlink()
+    store = RecordStore(config.paths.records_dir / "safe.jsonl")
+    records = store.load()
+    records["safe/27781"]["clause_refs"] = [
+        {
+            "from_article": 3,
+            "to_title_raw": "中华人民共和国外汇管理条例",
+            "to_key": "safe/27935",
+            "to_article": 5,
+            "kind": "引用",
+            "quote": "按照《中华人民共和国外汇管理条例》第五条规定",
+            "resolved": True,
+        },
+        {
+            "from_article": 7,
+            "to_title_raw": "某未登记办法",
+            "to_key": None,
+            "to_article": None,
+            "kind": "依据",
+            "quote": None,
+            "resolved": False,
+        },
+    ]
+    store.upsert(list(records.values()))
 
     stats = run_index(config)
+    assert stats.indexed == 2
 
-    assert stats.skipped == 1
-    assert stats.indexed == 1
+    conn = connect(config.paths.db_path)
+    try:
+        rows = conn.execute(
+            "SELECT from_article, to_title_raw, to_key, to_article, kind, quote, resolved "
+            "FROM clause_ref WHERE from_key = 'safe/27781' ORDER BY from_article"
+        ).fetchall()
+    finally:
+        conn.close()
+
+    assert len(rows) == 2
+    assert rows[0]["from_article"] == 3
+    assert rows[0]["to_title_raw"] == "中华人民共和国外汇管理条例"
+    assert rows[0]["to_key"] == "safe/27935"
+    assert rows[0]["to_article"] == 5
+    assert rows[0]["kind"] == "引用"
+    assert "第五条规定" in rows[0]["quote"]
+    assert rows[0]["resolved"] == 1
+
+    # 解析不到目标的引用同样入库，供 stats 统计「未解析 Top N」
+    assert rows[1]["to_title_raw"] == "某未登记办法"
+    assert rows[1]["to_key"] is None
+    assert rows[1]["resolved"] == 0
 
 
 def test_index_without_records_explains(make_project):
@@ -111,10 +160,10 @@ def test_index_updates_changed_document(crawled_project):
 
 
 def test_index_picks_up_md_path(crawled_project):
-    from tmfkb.render.markdown import render_source
+    from tmfkb.render.markdown import render_all
 
     config = crawled_project
-    render_source(config, "safe", out=io.StringIO())
+    render_all(config, sources=["safe"], out=io.StringIO())
     run_index(config)
 
     conn = connect(config.paths.db_path)
@@ -126,7 +175,10 @@ def test_index_picks_up_md_path(crawled_project):
         conn.close()
 
     assert row["md_path"] is not None
+    # 路径相对 knowledge-base/ 存放，并真实落在交付目录里
     assert row["md_path"].endswith(".md")
+    assert row["md_path"].startswith("国家外汇管理局/")
+    assert (config.paths.kb_dir / row["md_path"]).is_file()
 
 
 def test_index_syncs_md_path_even_when_body_unchanged(crawled_project):
@@ -138,7 +190,7 @@ def test_index_syncs_md_path_even_when_body_unchanged(crawled_project):
 
     store = RecordStore(config.paths.records_dir / "safe.jsonl")
     records = store.load()
-    records["safe/27781"]["md_path"] = "data/md/2026/新路径.md"
+    records["safe/27781"]["md_path"] = "国家外汇管理局/其他/新路径.md"
     store.upsert(list(records.values()))
 
     stats = run_index(config)
@@ -151,4 +203,4 @@ def test_index_syncs_md_path_even_when_body_unchanged(crawled_project):
         ).fetchone()
     finally:
         conn.close()
-    assert row["md_path"] == "data/md/2026/新路径.md"
+    assert row["md_path"] == "国家外汇管理局/其他/新路径.md"

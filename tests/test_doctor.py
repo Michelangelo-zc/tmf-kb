@@ -23,9 +23,29 @@ def test_doctor_ok_exit_code(make_project, monkeypatch):
     assert code == 0
     assert "[OK" in text
     assert "结论：" in text
-    assert "环境就绪" in text
-    # 三个源都从配置里读出来了
+    # 新项目还没有交付物：doctor 会提示 knowledge-base 为空，但不算失败
+    assert "[WARN] knowledge-base" in text
+    assert "可以用" in text
+    # 两个源都从配置里读出来了
     assert "fgk" in text and "safe" in text
+
+
+def test_doctor_ready_when_kb_has_content(make_project, monkeypatch):
+    """交付目录里已有 md 时，所有检查通过，结论是「环境就绪」。"""
+    root = make_project()
+    kb_dir = root / "knowledge-base"
+    kb_dir.mkdir()
+    (kb_dir / "README.md").write_text("# 知识库\n", encoding="utf-8")
+    monkeypatch.chdir(root)
+
+    out = io.StringIO()
+    code = run_doctor(network=False, out=out)
+    text = out.getvalue()
+
+    assert code == 0
+    assert "[OK  ] knowledge-base" in text
+    assert "1 个 md" in text
+    assert "环境就绪" in text
 
 
 def test_doctor_bad_config_returns_2(make_project, monkeypatch):
