@@ -1,0 +1,15 @@
+# 虚拟环境
+.venv/
+uv.lock
+
+# 运行期数据：抓下来的原始页面、生成的 Markdown、SQLite 库
+data/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# 系统
+.DS_Store

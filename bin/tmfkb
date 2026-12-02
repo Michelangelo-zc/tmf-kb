@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# 免安装启动器：不依赖 pip install，直接把 src/ 挂到 PYTHONPATH 上运行。
+#
+#   ./bin/tmfkb doctor
+#   ./bin/tmfkb doctor --network
+#
+# 优先用项目内的 .venv，没有就用系统 python3；都可用 TMFKB_PYTHON 覆盖：
+#   TMFKB_PYTHON=/usr/local/bin/python3.12 ./bin/tmfkb doctor
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+PY="${TMFKB_PYTHON:-$ROOT/.venv/bin/python}"
+if [ ! -x "$PY" ]; then
+  PY="$(command -v python3)"
+fi
+
+# 把项目根钉死，这样从任何目录执行都能找到 config/ 和 data/。
+# 已经显式设过 TMFKB_ROOT 就尊重原值。
+export TMFKB_ROOT="${TMFKB_ROOT:-$ROOT}"
+
+exec env PYTHONPATH="$ROOT/src${PYTHONPATH:+:$PYTHONPATH}" "$PY" -m tmfkb "$@"

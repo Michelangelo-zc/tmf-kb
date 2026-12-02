@@ -1,0 +1,95 @@
+# ─────────────────────────────────────────────────────────────
+# 数据源定义（P0 阶段三处）
+#
+# 三个 URL 分工不同，别混用：
+#   list_url   给人看的栏目页
+#   api_url    机器实际调用的接口（JSON / XML）
+#   probe_url  自检探活用，默认取 base_url
+#
+# adapter 决定用哪个抓取器，只允许取：
+#   fgk_json   总局政策法规库，JSON 检索接口
+#   sh_was     上海税务局，WAS 检索接口（POST，返回 XML）
+#   safe_html  外汇管理局，静态 HTML 列表页
+#
+# 校验规则见 src/tmfkb/config.py：缺必填项、拼错字段、http 明文地址、
+# 跨域名、限速越界，都会在 `tmfkb doctor` 阶段直接报错。
+#
+# 下面每条 notes 都是 2026-11 真机实测记下来的，不是猜的。
+# ─────────────────────────────────────────────────────────────
+
+version: 1
+
+sources:
+  # ── 1. 总局政策法规库 ──────────────────────────────────────
+  - key: fgk
+    name: 国家税务总局 · 政策法规库
+    adapter: fgk_json
+    enabled: true
+    base_url: https://fgk.chinatax.gov.cn
+    probe_url: https://fgk.chinatax.gov.cn/
+    api_url: https://fgk.chinatax.gov.cn/search5/search/s
+    params:
+      siteCode: bm29000002     # 站点编码：总局本级
+      column: 政策法规          # 栏目
+      orderBy: "5"             # 5 = 按发布日期倒序
+      indexCode: "1"
+    notes: >
+      【2026-11 实测】
+      · 必须 https + 带 Referer，否则 302 跳走。
+      · 每页固定 10 条，pageSize 参数无效。
+      · 总数在 searchResultAll.total（当前 4975）；
+        searchResultAll.searchTotal 是"本页条数"，别当总数用。
+      · 返回体里已含全文（content）和附件（appendix），
+        所以这个源不用再抓详情页——一条 JSON 就是一份完整档案。
+      · 分页上限：pageNum ≤ 493（第 493 页剩 8 条），494 起返回空。
+        4975 条里约 47 条翻不到。startTime / endTime / formulatedYear /
+        searchword 在后端全部被忽略，暂时无法用切片补齐（见开发文档 §15）。
+      · url 字段是 http，入库前统一改写为 https。
+
+  # ── 2. 上海税务局 ─────────────────────────────────────────
+  - key: sh_was
+    name: 国家税务总局上海市税务局 · 政策法规
+    adapter: sh_was
+    enabled: true
+    base_url: https://shanghai.chinatax.gov.cn
+    probe_url: https://shanghai.chinatax.gov.cn/
+    list_url: https://shanghai.chinatax.gov.cn/zcfw/zcfgk/zzs/
+    api_url: https://shanghai.chinatax.gov.cn/was5/web/search
+    params:
+      channelid: "123952"      # 政策法规库频道（不是栏目的 channelid，见下）
+      prepage: "15"            # 每页条数，接口认这个参数
+    notes: >
+      【2026-11 实测】
+      · 列表页是 JS 渲染的，静态 HTML 里没有条目。
+        真正的数据接口是 POST /was5/web/search，返回 XML；
+        表单参数：channelid / searchword / extrasql / page / prepage。
+      · 页面隐藏域里的 channelid=198173、JS 里出现的 237963 都不是数据频道，
+        发过去只会拿回一个 HTML 页面。只有 123952 返回 XML，
+        而它是【整个政策法规库】共 5668 条，不是单独的增值税栏目。
+        所以：抓全库，再按下面的 URL 规则分类。
+      · 每条记录的 URL 形如 /zcfw/zcfgk/{税种}/202611/t481996.html，
+        第 4 段就是税种子栏目：
+          zzs 增值税 / qysds 企业所得税 / grsds 个人所得税 /
+          jckss 进出口税收 / swzsgl 综合管理
+        下游可以直接用它填 tax_types，不必按栏目分开抓。
+      · 返回字段：TITLE 标题、WH 文号、DOCRELTIME 成文日期、
+        FWDW 发文单位、URL 详情页、PRINTTIME 发布日期。
+      · 分页：RECORDCOUNT=5668，PAGECOUNT=378（prepage=15）。
+      · robots.txt 会返回 403 WAF 拦截页（"您的访问请求可能对网站造成安全威胁"），
+        正常页面不受影响。按 0.5 QPS 抓，不做任何绕过。
+
+  # ── 3. 外汇管理局 ─────────────────────────────────────────
+  - key: safe
+    name: 国家外汇管理局 · 政策法规
+    adapter: safe_html
+    enabled: true
+    base_url: https://www.safe.gov.cn
+    probe_url: https://www.safe.gov.cn/
+    list_url: https://www.safe.gov.cn/safe/zcfg/index.html
+    params: {}
+    notes: >
+      【2026-11 实测】静态 HTML，无 JS、无接口，三个源里最简单。
+      · 翻页：/safe/zcfg/index.html（第 1 页）、index_2.html … index_28.html，
+        共 28 页；注意没有 index_1.html。
+      · 详情页：/safe/{年}/{月日}/{id}.html，例如 /safe/2026/0929/27935.html。
+      · 第 2 步先拿它跑通端到端链路。

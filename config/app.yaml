@@ -1,0 +1,49 @@
+# ─────────────────────────────────────────────────────────────
+# 全局运行参数
+#
+# 所有相对路径都以“项目根目录”（含 pyproject.toml 的那一层）为基准。
+# 想换到别的目录，不用改这里，设环境变量即可：
+#   TMFKB_ROOT=/opt/tmf-kb      指定项目根
+#   TMFKB_DATA_DIR=/data/tmfkb  指定数据目录（优先级高于本文件）
+#   TMFKB_CONFIG_DIR=/etc/tmfkb 指定配置目录（优先级高于默认 config/）
+#
+# ★ 只有一处需要你按公司实际情况改：http.user_agent 里的联系邮箱。
+#   对方站点的管理员只能靠这个找到我们。写一个不存在的地址，
+#   等于既没有礼貌也没有退路；被误判成扫描器时也没人替你说话。
+# ─────────────────────────────────────────────────────────────
+
+paths:
+  # 运行期数据目录：原始页面、Markdown、SQLite、日志都放这里
+  data_dir: data
+
+  # SQLite 索引库的位置。默认不写 = 跟随 data_dir（即 <data_dir>/tmfkb.sqlite3），
+  # 这样把 data_dir 搬到别处时，库会跟着走，不会出现“数据搬了、库在旧目录”。
+  # 确实要分离（比如库放共享盘）再放开下面这行：
+  # db_path: data/tmfkb.sqlite3
+
+http:
+  # 对端看到的身份。不要伪造成浏览器 UA——出了问题要能被对方找到人，
+  # 这也是我们不对任何站点做反爬绕过的前提。
+  # ★ 把邮箱换成你自己的（或内网工单地址），其余保持不动。
+  user_agent: "tmfkb/0.1 (TMF internal compliance KB; contact: compliance-it@tmf.example.com)"
+
+  # 连接超时 / 读取超时，单位秒
+  timeout_connect: 10
+  timeout_read: 30
+
+  # 同一个域名两次请求之间的最小间隔（秒）。
+  # 2.0 秒 = 0.5 QPS，是对站点的礼貌抓取上限。
+  # 只能调大，不能调小——低于 2.0 会直接启动失败。
+  min_interval_seconds: 2.0
+
+  # 失败重试次数（不含首次），以及指数退避的基数：等待 = base ** 次数
+  max_retries: 3
+  backoff_base: 2.0
+
+  # 单页体积上限（字节）。8 MiB。超过就判定为异常页面，不往下解析。
+  max_page_bytes: 8388608
+
+  # 代理。留空 = 不显式设置，由 requests 读 HTTPS_PROXY / HTTP_PROXY 环境变量
+  # （公司网络通常就是这么配的，先不用填）。
+  # 需要写死时填完整地址，例如：proxy: "http://proxy.tmf.corp:8080"
+  proxy: ""
