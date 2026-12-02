@@ -44,6 +44,10 @@ python3.11 -m venv .venv
 ./bin/tmfkb doctor --network  # 额外探测两个站点是否可达
 ```
 
+clone 下来就能直接读 `knowledge-base/`（它是交付物，进 git）。
+`stats` / `verify` / `update` 需要 `data/`（原始页面、记录、SQLite 账本，不进 git）：
+要么按下面「首次全量抓取」跑一遍，要么把旧机器的 `data/` 目录整个拷过来。
+
 `bin/tmfkb` 是免安装启动器：它会自动找项目根、挂好 `PYTHONPATH`，从任何目录执行都可以。
 想用系统 Python 时也可以 `TMFKB_PYTHON=/usr/bin/python3 ./bin/tmfkb doctor`。
 
