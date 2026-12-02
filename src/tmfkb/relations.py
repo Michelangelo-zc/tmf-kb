@@ -156,7 +156,7 @@ def build_index(
         if record.get("title"):
             by_title.setdefault(normalize_name(record["title"]), doc_key)
         count = record.get("article_count")
-        if isinstance(count, int) and count > 0:
+        if isinstance(count, int):
             article_counts[doc_key] = count
 
     normalized_aliases: dict[str, str] = {}

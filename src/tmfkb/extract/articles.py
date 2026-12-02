@@ -20,7 +20,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from .structure import KIND_HEADING, Block, blocks_to_text
+from .structure import KIND_HEADING, KIND_PARAGRAPH, Block, blocks_to_text
 from .text import collapse
 
 #: 至少切出这么多条，才认为这篇有条文结构。
@@ -32,6 +32,13 @@ ARTICLE = re.compile(r"^第\s*([一二三四五六七八九十百千零〇两\d]
 
 #: 第X编 / 第X章 / 第X节
 CHAPTER = re.compile(r"^第\s*([一二三四五六七八九十百千零〇两\d]{1,8})\s*([编章节])")
+
+#: 同一段里被 HTML 合并的条：「……（1-比例税率） 第八条 委托加工……」。
+#: 只在「空白 + 第N条 + 空白」的位置切，而且 N 必须正好是当前条号的下一号 ——
+#: 正文里「依照第四十一条的规定」不是分条，靠这个约束才不会切错。
+MERGED_ARTICLE = re.compile(
+    r"[ \u3000\n](?=第\s*([一二三四五六七八九十百千零〇两\d]{1,8})\s*条[ \u3000\n])"
+)
 
 KIND_PREAMBLE = "preamble"
 KIND_CHAPTER = "chapter"
@@ -119,8 +126,48 @@ def chinese_to_int(raw: str) -> int | None:
     return total + current
 
 
+def _next_article_cut(text: str, expected: int) -> int | None:
+    """找到「下一号条」在文本里的起点；不是下一号就不切。"""
+    for match in MERGED_ARTICLE.finditer(text):
+        number = chinese_to_int(match.group(1))
+        if number == expected:
+            return match.start()
+    return None
+
+
+def _split_merged(blocks: list[Block]) -> list[Block]:
+    """把被合并进同一段的条拆开（只认「下一号」，避免误切正文引用）。"""
+    out: list[Block] = []
+    current: int | None = None
+    for block in blocks:
+        if block.kind != KIND_PARAGRAPH:
+            out.append(block)
+            continue
+
+        text = block.text
+        while text:
+            article_match = ARTICLE.match(text)
+            if article_match:
+                current = chinese_to_int(article_match.group(1))
+            elif CHAPTER.match(text):
+                current = None
+
+            cut = _next_article_cut(text, current + 1) if current is not None else None
+            if cut is None:
+                out.append(Block(kind=block.kind, text=text))
+                break
+
+            head = text[:cut].strip()
+            if head:
+                out.append(Block(kind=block.kind, text=head))
+            text = text[cut:].strip()
+
+    return out
+
+
 def segment(blocks: list[Block]) -> ArticleDoc:
     """把正文块切成 Section 序列。"""
+    blocks = _split_merged(blocks)
     sections: list[Section] = []
     buffer: list[Block] = []
     kind = KIND_PREAMBLE
@@ -207,3 +254,39 @@ def segment(blocks: list[Block]) -> ArticleDoc:
         )
 
     return ArticleDoc(sections=tuple(sections))
+
+
+_DIGIT_CN = "零一二三四五六七八九"
+
+
+def int_to_chinese(value: int) -> str:
+    """条文序号 → 中文写法（3 → 三，22 → 二十二，105 → 一百零五）。
+
+    给渲染层用：链接文字写「第 22 条」读起来别扭，写「第二十二条」才对。
+    """
+    if value <= 0:
+        return str(value)
+    if value < 10:
+        return _DIGIT_CN[value]
+    if value < 20:
+        return "十" + (_DIGIT_CN[value - 10] if value > 10 else "")
+    if value < 100:
+        tens, ones = divmod(value, 10)
+        return _DIGIT_CN[tens] + "十" + (_DIGIT_CN[ones] if ones else "")
+    if value < 1000:
+        hundreds, rest = divmod(value, 100)
+        text = _DIGIT_CN[hundreds] + "百"
+        if rest == 0:
+            return text
+        if rest < 10:
+            return text + "零" + _DIGIT_CN[rest]
+        return text + int_to_chinese(rest)
+    if value < 10000:
+        thousands, rest = divmod(value, 1000)
+        text = _DIGIT_CN[thousands] + "千"
+        if rest == 0:
+            return text
+        if rest < 100:
+            return text + "零" + int_to_chinese(rest)
+        return text + int_to_chinese(rest)
+    return str(value)

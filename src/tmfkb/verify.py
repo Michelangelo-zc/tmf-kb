@@ -225,7 +225,7 @@ def run_verify(
             else:
                 diag.md_ok += 1
 
-        diag.orphans = _check_orphans(config, records, md_files, diag)
+        diag.orphans = _check_orphans(config, every, md_files, diag)
         _check_links(records, metas, anchors, diag)
         _verify_db(config, key, records, diag)
         diags.append(diag)
@@ -256,12 +256,13 @@ def run_verify(
 
 def _check_orphans(
     config: AppConfig,
-    records: dict[str, dict],
+    all_records: dict[str, dict],
     md_files: dict[str, Path],
     diag: Diag,
 ) -> int:
+    """孤儿判定必须用**全部**记录：只看一个源，会把别的源的文件全当成孤儿。"""
     known = {
-        record["md_path"] for record in records.values() if record.get("md_path")
+        record["md_path"] for record in all_records.values() if record.get("md_path")
     }
     candidates = {
         rel: path

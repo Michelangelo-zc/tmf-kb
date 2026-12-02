@@ -149,6 +149,8 @@ CREATE TABLE IF NOT EXISTS run (
 """
 
 _DROP_ORDER = (
+    # v1 遗留的 FTS5 索引（虚拟表 + 影子表），不清掉会永久占着一百多兆
+    "document_fts",
     "attachment",
     "clause_ref",
     "relation",
@@ -187,6 +189,9 @@ def init_schema(conn: sqlite3.Connection, *, rebuild: bool = False) -> None:
 
     conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
     conn.commit()
+    if rebuild:
+        # 旧库可能有一百多兆（v1 存了正文）。删表不会缩小文件，必须 VACUUM。
+        conn.execute("VACUUM")
 
 
 def schema_version(conn: sqlite3.Connection) -> int:

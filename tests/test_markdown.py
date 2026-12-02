@@ -121,7 +121,7 @@ def test_cite_renders_relative_link_and_section():
     )
     assert "](税收征收管理法.md#art-22)" in text
     assert "## 本文引用条文" in text
-    assert "《中华人民共和国税收征收管理法》第22条" in text
+    assert "《中华人民共和国税收征收管理法》第二十二条" in text
 
 
 def test_cited_by_renders_back_link():

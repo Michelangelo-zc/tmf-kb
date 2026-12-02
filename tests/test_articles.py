@@ -108,3 +108,33 @@ def test_inline_article_reference_is_not_a_new_article():
 def test_article_numbers_round_trip(raw: str):
     value = chinese_to_int(raw)
     assert value is not None and value > 0
+
+
+def test_merged_articles_in_one_paragraph_are_split():
+    """排版把几条塞进同一段（Word 导出的页面很常见），要按「下一号」切开。"""
+    text = (
+        "第七条 纳税人自产自用的应税消费品。 组成计税价格=（成本+利润） "
+        "第八条 委托加工的应税消费品。 "
+        "第九条 进口的应税消费品。"
+    )
+    doc = segment([para(text)])
+    labels = [section.label for section in doc.articles]
+    assert labels == ["第七条", "第八条", "第九条"]
+    assert doc.articles[1].blocks[0].text.startswith("委托加工")
+
+
+def test_in_text_article_reference_is_not_split():
+    """正文里的「依照第四十一条的规定」不是分条。"""
+    text = "第七条 纳税人应当依照第四十一条的规定办理。"
+    doc = segment([para(text)])
+    assert doc.article_count == 1
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [(1, "一"), (10, "十"), (12, "十二"), (22, "二十二"), (100, "一百"), (105, "一百零五"), (120, "一百二十")],
+)
+def test_int_to_chinese(value: int, expected: str):
+    from tmfkb.extract.articles import int_to_chinese
+
+    assert int_to_chinese(value) == expected

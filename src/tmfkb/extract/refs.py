@@ -282,7 +282,12 @@ def resolve_refs(
             continue  # 指向自己，不产生跨文档边
         else:
             count = index.article_count(target)
-            if count and article > count:
+            if count == 0:
+                # 目标文件没切出条文（正文只有附件、或解析失败），
+                # 链到 #art-N 一定是死链，宁可标未解析
+                reason = "目标文件无条文结构"
+                target = None
+            elif count and article > count:
                 reason = f"条号越界（目标共 {count} 条）"
                 target = None
 

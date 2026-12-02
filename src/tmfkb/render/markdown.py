@@ -31,7 +31,13 @@ from .. import __version__
 from ..adapters import build_adapter
 from ..config import AppConfig
 from ..errors import TmfkbError
-from ..extract.articles import KIND_ARTICLE, KIND_CHAPTER, ArticleDoc, segment
+from ..extract.articles import (
+    KIND_ARTICLE,
+    KIND_CHAPTER,
+    ArticleDoc,
+    int_to_chinese,
+    segment,
+)
 from ..extract.levels import LEVEL_OTHER, LEVEL_ORDER
 from ..extract.structure import KIND_HEADING, KIND_LIST_ITEM, KIND_TABLE, Block
 from ..status import BASIS_OFFICIAL, STATUS_VALID
@@ -366,7 +372,9 @@ def _ref_link(
         article = ref.get("article")
 
     target_path = paths.get(target_key or "")
-    label = f"《{title}》第{article}条" if article else f"《{title}》"
+    label = (
+        f"《{title}》第{int_to_chinese(int(article))}条" if article else f"《{title}》"
+    )
     if not target_path:
         return label
     href = _relative_link(rel_path, target_path) + (f"#art-{article}" if article else "")
@@ -398,9 +406,9 @@ def _render_cites(
             "| "
             + " | ".join(
                 [
-                    _cell(f"第{own_article}条" if own_article else "全文"),
+                    _cell(f"第{int_to_chinese(int(own_article))}条" if own_article else "全文"),
                     _cell(link),
-                    _cell(f"第{other_article}条" if other_article else "-"),
+                    _cell(f"第{int_to_chinese(int(other_article))}条" if other_article else "-"),
                     _cell(ref.get("kind") or ""),
                     _cell(_shorten(ref.get("quote") or "", 80)),
                 ]
