@@ -51,7 +51,11 @@ from .relations import (
     build_same_doc_edges,
     normalize_name,
 )
-from .status import IncomingRef, derive as derive_status
+from .status import (
+    BASIS_OFFICIAL,
+    IncomingRef,
+    derive as derive_status,
+)
 from .store import RecordStore, atomic_write_text, utc_now_iso
 
 #: 低于这个分数进复核队列
@@ -187,7 +191,11 @@ def analyze_all(
                     "body_chars": len(text),
                     "doc_type": fields.doc_type,
                     "summary": fields.summary,
-                    "effective_date": fields.effective_date,
+                    # 页面元数据明确写了生效日期就用它；没有才用正文正则抽的。
+                    # 正文里常出现「自2000年7月1日起施行」这种历史沿革句，
+                    # 拿它覆盖元数据会把一部 2024 年修正的法写成 2000 年生效。
+                    "effective_date": record.get("effective_date")
+                    or fields.effective_date,
                     "level": level,
                     "level_basis": level_basis,
                     "tax_types": derive_tax_types(record.get("title") or "", text),
@@ -241,6 +249,8 @@ def analyze_all(
                 incoming=incoming.get(doc_key, []),
                 today=today,
                 title=record.get("title"),
+                official_basis=record.get("status_official_basis")
+                or BASIS_OFFICIAL,
             )
             # 状态没变就沿用上一次的基准日：否则每周跑一次 update，
             # 5,000 多个文件的 front matter 全都会因为日期变化而进 diff，
@@ -484,10 +494,16 @@ def _resolve(config: AppConfig, value: str | None) -> Path | None:
 
 
 def _available_sources(config: AppConfig) -> list[str]:
+    """只认 sources.yaml 里定义过的源。
+
+    目录里偶尔会出现手工拷贝产生的 `myq 2.jsonl` 这类文件，
+    不认识的源名直接忽略，不能让它把整条流水线带崩。
+    """
+    known = {source.key for source in config.sources}
     return [
         path.stem
         for path in sorted(config.paths.records_dir.glob("*.jsonl"))
-        if path.stat().st_size > 0
+        if path.stat().st_size > 0 and path.stem in known
     ]
 
 

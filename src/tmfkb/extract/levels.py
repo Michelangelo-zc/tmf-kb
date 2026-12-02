@@ -17,6 +17,7 @@ LEVEL_STATE_COUNCIL = "国务院文件"
 LEVEL_DEPARTMENT_RULE = "部门规章"
 LEVEL_NORMATIVE = "规范性文件"
 LEVEL_WORK_NOTICE = "工作通知"
+LEVEL_ACCOUNTING = "会计资料"
 LEVEL_OTHER = "其他"
 
 #: 目录顺序 = 效力从高到低。生成目录和索引页都按这个顺序排。
@@ -27,6 +28,7 @@ LEVEL_ORDER = (
     LEVEL_DEPARTMENT_RULE,
     LEVEL_NORMATIVE,
     LEVEL_WORK_NOTICE,
+    LEVEL_ACCOUNTING,
     LEVEL_OTHER,
 )
 
@@ -58,6 +60,10 @@ def level_of(
     doc_type: str | None = None,
 ) -> tuple[str, str]:
     """返回 (层级, 依据)。依据只有两种：官方标注 / 规则推定。"""
+    if source_key == "myq":
+        # 第三方整理的会计文库：不是法规，单独给一个层级，避免冒充部门规章
+        return LEVEL_ACCOUNTING, INFERRED
+
     if source_key == "fgk" and label:
         mapped = FGK_LEVEL_MAP.get(label.strip())
         if mapped:

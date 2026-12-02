@@ -161,8 +161,9 @@ def run_update(
 
 def _snapshot(config: AppConfig) -> dict[str, dict[str, Any]]:
     snap: dict[str, dict[str, Any]] = {}
+    known = {source.key for source in config.sources}
     for path in sorted(config.paths.records_dir.glob("*.jsonl")):
-        if path.stat().st_size == 0:
+        if path.stat().st_size == 0 or path.stem not in known:
             continue
         for doc_key, record in RecordStore(path).load().items():
             snap[doc_key] = {

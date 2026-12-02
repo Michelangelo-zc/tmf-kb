@@ -170,7 +170,7 @@ SOURCE_ALLOWED_KEYS = {
 | 字段拼错/多写字段 | `config/sources.yaml: sources[1]: 出现未知字段 adaper（允许的字段：…）` |
 | key 不合法 | `config/sources.yaml: sources[1].key: key='FGK' 不合法：需小写字母开头，2~16 位…` |
 | key 重复 | `config/sources.yaml: sources[2].key 与 sources[0] 重复：'fgk'` |
-| adapter 不在白名单 | `config/sources.yaml: sources[1].adapter: adapter='foo' 不在白名单内，可选：fgk_json, safe_html` |
+| adapter 不在白名单 | `config/sources.yaml: sources[1].adapter: adapter='foo' 不在白名单内，可选：fgk_json、safe_html、myq_sitemap` |
 | 缺必填字段 | `config/sources.yaml: sources[1].name: 缺少必填项` |
 | `enabled` 写成带引号的字符串 | `…enabled: 应为 true/false，实际是字符串（'yes'）…` |
 | URL 是 http | `…base_url: 必须是 https 地址，当前是 'http://…'…` |
@@ -195,7 +195,7 @@ SOURCE_ALLOWED_KEYS = {
 
 ---
 
-## 3. 两个现有源的实测要点
+## 3. 三个现有源的实测要点
 
 以下数字来自 `sources.yaml` 的 `notes` 和适配器文件头，是 2026 年真机实测，
 不是从文档里抄的推测值。
@@ -242,7 +242,7 @@ SOURCE_ALLOWED_KEYS = {
 - 文号的三级兜底：`div.condition` → 标题 → 正文开头；都找不到就留 `warnings`，
   不硬编一个。
 
-### 3.3 两个源对照
+### 3.3 总局与外汇局对照
 
 | | `fgk` | `safe` |
 | --- | --- | --- |
@@ -254,6 +254,23 @@ SOURCE_ALLOWED_KEYS = {
 | 是否额外抓详情 | 是（`wants_detail=True`） | 否（详情页就是 `load_document`） |
 | 文档 id | 详情页 URL 里的 `cXXXXXX` 段 | URL 末段数字 |
 | 已知坑 | 493 页上限、正文截断、http 需改 https | 没有 `index_1.html`；末页 404 |
+
+### 3.4 MaoDocs 会计文库（`myq` / `myq_sitemap`）
+
+- **性质不同**：前两个是政府官网，这个是第三方整理的会计法规文库
+  （VuePress 2 静态站）。所以状态一律标 `第三方标注`，层级标 `会计资料`，
+  不能冒充官方结论、也不能算部门规章。
+- **列表就是 sitemap**：`https://docs.maoyanqing.com/sitemap.xml`。
+  全站 1242 条，用 `params.section: /accounting/` 过滤，只收该栏目。
+- **栏目页要跳过**：`/accounting/ent/am/` 这种以 `/` 结尾的是自动生成的目录，
+  正文不到 100 字；适配器只收 `.html` 结尾的正文页（507 个）。
+- **页面自带元数据框**：`#markdown-content` 开头的 `.hint-container` 里写着
+  发文机关 / 发布日期 / 生效日期 / 时效性 / 文号 / 原文链接，适配器把它拆进
+  front matter，并把提示框从正文里删掉，避免重复。
+- **doc id 用路径生成**：不同栏目下都有 `00.html`、`01.html`，
+  按文件名取 id 会撞车，所以 `myq/ent-cas-00`、`myq/gov-00` 这样拼路径。
+- `wants_detail()` 为 `False`：列表只有 URL，元数据和正文都在同一张详情页里。
+- robots.txt 是 `Disallow:`（不禁止），但仍然按 0.5 QPS 抓。
 
 ---
 

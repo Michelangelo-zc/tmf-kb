@@ -123,7 +123,14 @@ def crawl_source(
         store_kwargs = {"issue_date": item.issue_date, "suffix": adapter.raw_suffix}
         cached = raw_store.load(source_key, item.url, **store_kwargs)
 
-        if cached is not None and not refresh:
+        # 列表带 lastmod 的源（会计文库）：只有页面真的改过才重抓，
+        # 没改过的直接吃缓存，每周不用把 500 多页重下一遍。
+        doc_key_hint = f"{source_key}/{adapter.stable_id(item.url)}"
+        lastmod = (item.payload or {}).get("lastmod") if item.payload else None
+        previous_lastmod = (existing.get(doc_key_hint) or {}).get("list_lastmod")
+        force_by_lastmod = bool(lastmod and previous_lastmod and lastmod != previous_lastmod)
+
+        if cached is not None and not refresh and not force_by_lastmod:
             raw, origin = cached, "缓存"
             stats.from_cache += 1
         elif offline:
@@ -136,7 +143,7 @@ def crawl_source(
             except TmfkbError as exc:
                 stats.failed += 1
                 stats.failures.append((item.url, str(exc)))
-                doc_key = f"{source_key}/{doc_id_from_url(item.url)}"
+                doc_key = f"{source_key}/{adapter.stable_id(item.url)}"
                 misses = state.mark_missing(doc_key)
                 print(f"{prefix} 失败（{misses}/{MISSING_THRESHOLD}）：{exc}", file=stream)
                 if misses >= MISSING_THRESHOLD and not state.is_gone(doc_key):
@@ -165,6 +172,7 @@ def crawl_source(
             raw_path=raw_store.path_for(source_key, item.url, **store_kwargs),
             root=config.paths.root,
             content_sha256=_sha256(raw),
+            doc_id=adapter.stable_id(item.url),
         )
 
         # 已抓过且内容未变：跳过详情页，省掉一次请求（增量更新的关键）
@@ -403,6 +411,7 @@ def _detail_fields(
         "detail_sha256": detail_sha,
         "detail_fetched_at": utc_now_iso(),
         "status_official": page.status,
+        "status_official_basis": page.status_basis,
         "notes": page.notes,
         "body_chars": len(body),
     }
@@ -479,9 +488,10 @@ def build_record(
     raw_path: Path,
     root: Path,
     content_sha256: str,
+    doc_id: str | None = None,
 ) -> dict:
     """把「列表条目 + 解析结果」拼成一行 JSON 记录。"""
-    doc_id = doc_id_from_url(item.url)
+    doc_id = doc_id or doc_id_from_url(item.url)
     return {
         "doc_key": f"{source_key}/{doc_id}",
         "doc_id": doc_id,
@@ -496,6 +506,8 @@ def build_record(
         "category": doc.category,
         "index_no": doc.index_no,
         "status_official": doc.status,
+        "status_official_basis": doc.status_basis,
+        "effective_date": doc.effective_date,
         "body_chars": doc.body_chars,
         "attachments": [
             {"name": a.name, "url": a.url, "ext": a.ext} for a in doc.attachments
@@ -504,6 +516,8 @@ def build_record(
         "content_sha256": content_sha256,
         "fetched_at": utc_now_iso(),
         "warnings": list(doc.warnings),
+        # 列表页给的「最后修改时间」（目前只有会计文库的 sitemap 有）
+        "list_lastmod": (item.payload or {}).get("lastmod") if item.payload else None,
     }
 
 

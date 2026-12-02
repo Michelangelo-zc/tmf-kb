@@ -53,6 +53,7 @@ MAX_NAME_BYTES = 180
 SITE_DIRS = {
     "fgk": "国家税务总局",
     "safe": "国家外汇管理局",
+    "myq": "会计文库",
 }
 
 _ILLEGAL = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
@@ -635,8 +636,11 @@ def _load_records(
     config: AppConfig, sources: list[str] | None
 ) -> dict[str, dict[str, Any]]:
     records: dict[str, dict[str, Any]] = {}
+    known = {source.key for source in config.sources}
     keys = sources or [
-        path.stem for path in sorted(config.paths.records_dir.glob("*.jsonl"))
+        path.stem
+        for path in sorted(config.paths.records_dir.glob("*.jsonl"))
+        if path.stem in known
     ]
     for key in keys:
         path = config.paths.records_dir / f"{key}.jsonl"

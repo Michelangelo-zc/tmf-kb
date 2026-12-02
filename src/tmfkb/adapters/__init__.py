@@ -16,11 +16,13 @@ from ..net import Fetcher
 from ..store import RawStore
 from .base import Adapter
 from .fgk import FgkJsonAdapter
+from .myq import MyqSitemapAdapter
 from .safe import SafeHtmlAdapter
 
 ADAPTERS: dict[str, Type[Adapter]] = {
     FgkJsonAdapter.key: FgkJsonAdapter,
     SafeHtmlAdapter.key: SafeHtmlAdapter,
+    MyqSitemapAdapter.key: MyqSitemapAdapter,
 }
 
 

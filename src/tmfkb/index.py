@@ -327,8 +327,10 @@ def _json(value: Any) -> str:
 
 
 def _available_sources(config: AppConfig) -> list[str]:
+    """只认 sources.yaml 里定义过的源（忽略手工拷贝留下的 `xxx 2.jsonl`）。"""
+    known = {source.key for source in config.sources}
     return [
         path.stem
         for path in sorted(config.paths.records_dir.glob("*.jsonl"))
-        if path.stat().st_size > 0
+        if path.stat().st_size > 0 and path.stem in known
     ]

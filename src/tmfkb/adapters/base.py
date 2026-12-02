@@ -53,6 +53,8 @@ class DetailPage:
 
     body_blocks: list[Block]
     status: str | None = None
+    #: 状态的来源。第三方站点给的效力状态不能冒充「官方标注」
+    status_basis: str | None = None
     #: 官方注释。总局用来写「全文废止。参见：《…公告》（…2023年第8号）」
     notes: str = ""
     warnings: tuple[str, ...] = ()
@@ -78,6 +80,10 @@ class ParsedDoc:
     warnings: tuple[str, ...] = field(default_factory=tuple)
     #: 效力状态：全文有效 / 尚未生效 / 全文失效。不同站点给法不同，没有就 None
     status: str | None = None
+    #: 生效日期（页面元数据里直接给出的，比正文正则更可信）
+    effective_date: str | None = None
+    #: 状态来源：官方页面 = 官方标注；第三方整理站 = 第三方标注
+    status_basis: str | None = None
 
     @property
     def body_chars(self) -> int:
@@ -114,6 +120,12 @@ class Adapter(ABC):
         self.pages_read = 0
         #: 只强制重取列表页、不动详情页缓存（每周更新用）
         self.refresh_lists = False
+
+    def stable_id(self, url: str) -> str:
+        """URL → 稳定的文档 id。默认按路径最后一段取，站点 id 会撞车时覆盖它。"""
+        from ..store import doc_id_from_url
+
+        return doc_id_from_url(url)
 
     # ── 列表 ───────────────────────────────────────────────
     @abstractmethod

@@ -28,18 +28,20 @@ from .paths import Paths, find_project_root, resolve_config_dir, resolve_project
 
 # ── 适配器白名单 ──────────────────────────────────────────────
 # 新增一个源，必须先在适配器里实现同名抓取器，然后才能出现在这里。
-KNOWN_ADAPTERS = ("fgk_json", "safe_html")
+KNOWN_ADAPTERS = ("fgk_json", "safe_html", "myq_sitemap")
 
 # 每个适配器额外必填的“源级字段”
 ADAPTER_REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
     "fgk_json": ("api_url",),
     "safe_html": ("list_url",),
+    "myq_sitemap": ("list_url",),
 }
 
 # 每个适配器额外必填的 params 键
 ADAPTER_REQUIRED_PARAMS: dict[str, tuple[str, ...]] = {
     "fgk_json": ("siteCode", "column", "orderBy", "indexCode"),
     "safe_html": (),
+    "myq_sitemap": ("section",),
 }
 
 SOURCE_ALLOWED_KEYS = frozenset(

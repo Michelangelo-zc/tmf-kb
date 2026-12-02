@@ -39,6 +39,7 @@ STATUS_ORDER = (
 )
 
 BASIS_OFFICIAL = "官方标注"
+BASIS_THIRD_PARTY = "第三方标注"
 BASIS_TITLE = "官方标注（标题）"
 BASIS_REPEALED = "依据废止文件推定"
 BASIS_ASSUMED = "未发现废止文件推定"
@@ -108,6 +109,7 @@ def derive(
     incoming: Iterable[IncomingRef],
     today: str,
     title: str | None = None,
+    official_basis: str = BASIS_OFFICIAL,
 ) -> dict[str, Any]:
     """算出状态相关的全部字段。返回可直接写进记录的 dict。"""
     refs = list(incoming)
@@ -145,7 +147,7 @@ def derive(
     normalized = normalize_official(official)
     marked = marker_status(title)
     if normalized:
-        status, basis = normalized, BASIS_OFFICIAL
+        status, basis = normalized, official_basis
         if normalized in (STATUS_REPEALED, STATUS_PARTIAL):
             expire_date = expire_date or date_from_text(official) or effective_date
     elif marked:

@@ -14,6 +14,7 @@ from typing import Iterable
 
 #: (标签, 命中规则)。顺序 = 优先级，越靠前越具体。
 RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("会计", re.compile(r"会计准则|会计制度|会计处理|会计核算|会计政策|会计估计")),
     ("增值税", re.compile(r"增值税|营改增|进项税|销项税")),
     ("消费税", re.compile(r"消费税")),
     ("企业所得税", re.compile(r"企业所得税")),
@@ -40,7 +41,7 @@ RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("经常项目", re.compile(r"经常项目|货物贸易|服务贸易|转口贸易|结售汇")),
     ("国际收支", re.compile(r"国际收支|申报|统计数据")),
     ("反洗钱", re.compile(r"反洗钱|可疑交易|受益所有人")),
-    ("外汇检查", re.compile(r"外汇检查|行政处罚|违规|查处")),
+    ("外汇检查", re.compile(r"外汇检查|外汇违规|外汇行政处罚|非法买卖外汇")),
 )
 
 #: 兜底标签：一条规则都没命中时用

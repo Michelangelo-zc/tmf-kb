@@ -126,8 +126,9 @@ def build_catalog(config: AppConfig, *, out: TextIO | None = None) -> CatalogSta
 
 def _load_records(config: AppConfig) -> dict[str, dict[str, Any]]:
     records: dict[str, dict[str, Any]] = {}
+    known = {source.key for source in config.sources}
     for path in sorted(config.paths.records_dir.glob("*.jsonl")):
-        if path.stat().st_size:
+        if path.stat().st_size and path.stem in known:
             records.update(RecordStore(path).load())
     return records
 

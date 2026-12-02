@@ -67,3 +67,28 @@ sources:
       · 详情页元数据块（div.condition）给 索引号/分类/来源/发布日期/名称/文号，
         **没有效力状态字段**，状态只能由本库里的废止/修改文件推定。
       · 正文在 div.detail_content#content，附件链接在正文里。
+
+  # ── 3. MaoDocs 会计文库（第三方整理，只抓 accounting 栏目）──
+  - key: myq
+    name: MaoDocs 会计文库
+    adapter: myq_sitemap
+    enabled: true
+    base_url: https://docs.maoyanqing.com
+    probe_url: https://docs.maoyanqing.com/accounting/
+    list_url: https://docs.maoyanqing.com/sitemap.xml
+    params:
+      section: /accounting/     # 只收路径以它开头的页面，其他栏目（审计/评估/证券）不抓
+    notes: >
+      【2026-12 实测】VuePress 2 + Theme Hope 的静态站，不是政府官网，
+      是第三方整理的会计法规文库，所以状态标「第三方标注」，不能当官方结论。
+      · 站点声明 Disallow 为空，并提供 sitemap（1242 条）。
+        accounting 栏目下 607 条：507 个正文页（.html）+ 100 个栏目页（以 / 结尾，
+        只有链接列表、正文不到 100 字，抓进来会污染知识库，适配器直接跳过）。
+      · 正文页结构：main > #markdown-content，第一章是 <h2>、每条是 <p>，
+        开头有一个 .hint-container 元数据框：
+        发文机关 / 发布日期 / 生效日期 / 时效性 / 文号 / 原文链接。
+        适配器把它拆成 front matter，正文里去掉这个框。
+      · 标题在 main .vp-page-title h1；<script type="application/ld+json">
+        里还有 datePublished/dateModified，元数据缺日期时兜底。
+      · doc id 用路径生成（ent-cas-00），因为不同栏目下都有 00.html、01.html，
+        按文件名取 id 会撞车。

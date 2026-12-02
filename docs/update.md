@@ -85,7 +85,7 @@ git add -A && git commit -m "每周更新 $(date +%F)"
    ```bash
    ./bin/tmfkb doctor --network
    ```
-   两个源都应该是 `OK`；`WARN` 可以先看提示再决定要不要跑。
+   三个源都应该是 `OK`；`WARN` 可以先看提示再决定要不要跑。
 
 ---
 
@@ -335,7 +335,7 @@ git add -A && git commit -m "每周更新 $(date +%F)"
 
 ### 6.2 某一篇详情页 404
 
-两个源的行为不一样，别混为一谈：
+三个源的行为不一样，别混为一谈：
 
 **fgk（有独立详情页）**
 
