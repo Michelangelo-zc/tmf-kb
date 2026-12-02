@@ -8,6 +8,7 @@ from tmfkb.extract.refs import (
     KIND_DEFINE,
     RefCandidate,
     clean_law,
+    detect_local_aliases,
     extract_refs,
     resolve_refs,
 )
@@ -134,3 +135,45 @@ def test_resolve_refs_keeps_unresolved_for_later():
     )
     assert out[0]["resolved"] is False
     assert out[0]["to_title_raw"] == "民法典"
+
+
+def test_extract_bare_reference_with_known_name():
+    """公文里大量出现「增值税法第三条」，不带书名号。"""
+    refs = extract_refs(
+        "增值税法第三条所称货物，包括有形动产、电力、热力、气体等。",
+        names={"中华人民共和国增值税法", "增值税法"},
+    )
+    assert len(refs) == 1
+    assert refs[0].law == "增值税法"
+    assert refs[0].article == 3
+    assert refs[0].kind == KIND_DEFINE
+
+
+def test_extract_bare_reference_needs_known_name():
+    """名字表里没有的，一律不认 —— 宁可漏，不可错连。"""
+    refs = extract_refs("某部没登记的法律第三条规定了……", names={"中华人民共和国增值税法"})
+    assert refs == []
+
+
+def test_local_alias_expands_short_name():
+    text = (
+        "《中华人民共和国增值税法》（以下简称增值税法）自2026年1月1日起施行。"
+        "增值税法第二十条规定了核定销售额的情形。"
+    )
+    local = detect_local_aliases(text)
+    assert local == {"增值税法": "中华人民共和国增值税法"}
+
+    refs = extract_refs(
+        text, names={"中华人民共和国增值税法", "增值税法"}, local_aliases=local
+    )
+    assert refs[0].law == "中华人民共和国增值税法"
+    assert refs[0].article == 20
+
+
+def test_bare_self_reference_is_ignored():
+    refs = extract_refs(
+        "本条例第三条规定的情形，依照本条例第五条处理。",
+        names={"中华人民共和国增值税法实施条例", "本条例"},
+        ignore=["本条例"],
+    )
+    assert refs == []

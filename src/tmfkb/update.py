@@ -2,7 +2,7 @@
 
     tmfkb update            日常更新（约 30~40 分钟）
     tmfkb update --full     季度全量刷新详情页（约 3 小时）
-    tmfkb update --dry-run  只报告会做什么，不写任何文件
+    tmfkb update --dry-run  预演：不写 Markdown/索引，但仍会抓取
 
 流程：
 
@@ -88,7 +88,9 @@ def run_update(
             key,
             pages=MAX_PAGES,
             skip_known=not full,
-            refresh=False,
+            # 全量模式下连同详情页一起重取（fgk 的 load_document 不发请求，
+            # 只是把列表 JSON 重新序列化；safe 的原始页面本身就是详情页）
+            refresh=full,
             # 列表页必须重取，否则缓存会让我们看不见新文件
             refresh_lists=True,
         )
@@ -98,6 +100,9 @@ def run_update(
         seen[key] = _seen_today(config, key)
 
         if not full:
+            # 全量模式的详情刷新已经由上面的 crawl_source(refresh=True) 完成
+            # （对 fgk 就是重抓详情页；对 safe 是重抓原始页面），这里不再重抓，
+            # 否则 fgk 会把 4,928 篇详情抓两遍。
             recent_records = _load_records(config, key)
             recent = [
                 doc_key
@@ -187,7 +192,7 @@ def _diff(
 
 
 def _print_plan(stream: TextIO, stats: UpdateStats) -> None:
-    print("\n预演结果（未写入任何文件）：", file=stream)
+    print("\n预演结果（未写入 Markdown/索引；抓取缓存已更新）：", file=stream)
     print(
         f"  新增 {len(stats.new)} · 内容变化 {len(stats.changed)} · "
         f"状态变化 {len(stats.status_changed)} · 下架 {len(stats.gone)}",

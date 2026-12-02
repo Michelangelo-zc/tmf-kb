@@ -34,8 +34,14 @@ from .errors import TmfkbError
 from .extract.articles import KIND_ARTICLE, ArticleDoc, segment
 from .extract.fields import ExtractedFields, extract_fields
 from .extract.levels import level_of
-from .extract.refs import extract_refs, resolve_refs
+from .extract.refs import (
+    detect_local_aliases,
+    extract_refs,
+    prepare_name_set,
+    resolve_refs,
+)
 from .extract.structure import blocks_to_text
+from .extract.text import collapse
 from .extract.taxonomy import tax_types as derive_tax_types
 from .relations import (
     AMENDS,
@@ -130,6 +136,7 @@ def analyze_all(
 
     # ── 第一轮：字段、条文、文档级关系 ──────────────────────
     index = build_index(all_records.values(), aliases=config.aliases.map)
+    known_names = prepare_name_set(_known_names(index, config), config.aliases.ignore)
     same_doc_edges = build_same_doc_edges(all_records.values())
     pending_refs: dict[str, list[dict[str, Any]]] = {}
 
@@ -150,7 +157,7 @@ def analyze_all(
                     doc_no=record.get("doc_no"),
                 )
                 artdoc = segment(blocks)
-                candidates = _collect_refs(artdoc, config)
+                candidates = _collect_refs(artdoc, config, known_names, text)
                 relations, unresolved = build_relations(
                     doc_key=doc_key,
                     title=record.get("title") or "",
@@ -235,6 +242,15 @@ def analyze_all(
                 today=today,
                 title=record.get("title"),
             )
+            # 状态没变就沿用上一次的基准日：否则每周跑一次 update，
+            # 5,000 多个文件的 front matter 全都会因为日期变化而进 diff，
+            # 真正的变更反而被淹掉。status_as_of 表示「这个状态最后一次被确认」。
+            unchanged = all(
+                record.get(key) == status.get(key)
+                for key in ("status", "status_basis", "expire_date", "repealed_by", "amended_by")
+            )
+            if unchanged and record.get("status_as_of"):
+                status["status_as_of"] = record["status_as_of"]
             record.update(status)
 
             stats.clause_refs += len(refs)
@@ -279,12 +295,39 @@ def analyze_all(
     return stats
 
 
-def _collect_refs(artdoc: ArticleDoc, config: AppConfig) -> list[dict[str, Any]]:
+def _known_names(index, config: AppConfig) -> set[str]:
+    """已知法规名表：全称、去「中华人民共和国」的简称、配置里的简称。
+
+    公文里的裸引用（「增值税法第二十条」）就靠它做后缀命中；
+    表里没有的名字一律不认，宁可漏也不许错连。
+    """
+    names: set[str] = set()
+    for title in index.titles.values():
+        name = collapse(title or "")
+        if not name:
+            continue
+        names.add(name)
+        bare = name.removeprefix("中华人民共和国")
+        if bare != name:
+            names.add(bare)
+    names.update(collapse(short) for short in config.aliases.map)
+    return names
+
+
+def _collect_refs(
+    artdoc: ArticleDoc,
+    config: AppConfig,
+    names: set[str],
+    full_text: str,
+) -> list[dict[str, Any]]:
     """按条文抽引用；不切分结构的文档按整篇抽。"""
     out: list[dict[str, Any]] = []
+    local = detect_local_aliases(collapse(full_text))
     if not artdoc.has_structure:
-        text = "\n".join(section.text for section in artdoc.sections)
-        for candidate in extract_refs(text, ignore=config.aliases.ignore):
+        text = collapse("\n".join(section.text for section in artdoc.sections))
+        for candidate in extract_refs(
+            text, ignore=config.aliases.ignore, names=names, local_aliases=local
+        ):
             out.append(
                 {
                     "law": candidate.law,
@@ -297,11 +340,13 @@ def _collect_refs(artdoc: ArticleDoc, config: AppConfig) -> list[dict[str, Any]]
         return out
 
     for section in artdoc.sections:
-        text = section.text
+        text = collapse(section.text)
         if not text:
             continue
         from_article = section.number if section.kind == KIND_ARTICLE else None
-        for candidate in extract_refs(text, ignore=config.aliases.ignore):
+        for candidate in extract_refs(
+            text, ignore=config.aliases.ignore, names=names, local_aliases=local
+        ):
             out.append(
                 {
                     "law": candidate.law,

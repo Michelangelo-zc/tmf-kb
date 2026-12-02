@@ -23,12 +23,20 @@ from dataclasses import dataclass
 from typing import Any, Iterable, Mapping
 
 STATUS_VALID = "现行有效"
+STATUS_AMENDED = "已修改"
 STATUS_REPEALED = "已废止"
 STATUS_PARTIAL = "部分失效"
 STATUS_NOT_YET = "尚未生效"
 STATUS_UNKNOWN = "未知"
 
-STATUS_ORDER = (STATUS_VALID, STATUS_NOT_YET, STATUS_PARTIAL, STATUS_REPEALED, STATUS_UNKNOWN)
+STATUS_ORDER = (
+    STATUS_VALID,
+    STATUS_AMENDED,
+    STATUS_NOT_YET,
+    STATUS_PARTIAL,
+    STATUS_REPEALED,
+    STATUS_UNKNOWN,
+)
 
 BASIS_OFFICIAL = "官方标注"
 BASIS_TITLE = "官方标注（标题）"
@@ -56,6 +64,10 @@ def normalize_official(raw: str | None) -> str | None:
         return STATUS_REPEALED
     if "尚未" in text or "未生效" in text:
         return STATUS_NOT_YET
+    # 「已修改」表示文本被后续文件改过，正文可能不是最新版本；
+    # 不能当成「现行有效」——那会让 Agent 以为手上的条文就是现行条文。
+    if "修改" in text:
+        return STATUS_AMENDED
     if "有效" in text:
         return STATUS_VALID
     return None

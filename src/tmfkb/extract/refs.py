@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 from .articles import chinese_to_int
 from .text import collapse
@@ -29,6 +29,16 @@ from .text import collapse
 #: 《X》第 N 条
 BOOK_REF = re.compile(
     r"《(?P<law>[^》]{2,80})》\s*第\s*(?P<no>[一二三四五六七八九十百千零〇两\d]{1,8})\s*条"
+)
+
+#: 不带书名号的写法：「增值税法第三条」「本条例第三条」。
+#: 政府公文里这种写法极多（实测《增值税法实施条例》全文 40+ 处），
+#: 只认书名号会把最重要的引用全漏掉。
+BARE_ARTICLE = re.compile(r"第\s*(?P<no>[一二三四五六七八九十百千零〇两\d]{1,8})\s*条")
+
+#: 《X》（以下简称 Y）—— 在同一篇里把简称登记下来，后面的「Y 第 N 条」才认得出
+LOCAL_ALIAS = re.compile(
+    r"《(?P<full>[^》]{2,80})》\s*[（(]\s*以下简称\s*(?P<short>[^）)]{2,20})\s*[）)]"
 )
 
 #: 本法/本条例/本办法 第 N 条 —— 指向自己，不算跨文档
@@ -45,6 +55,10 @@ KIND_DEFINE = "释义"
 KIND_BASIS = "依据"
 
 _LEAD_BASIS = re.compile(r"(根据|依据|依照|按照|遵照|参照|符合)\s*$")
+
+#: 裸引用里允许出现在法规名前面的连接词/动词；匹配到名字后不会包含它们
+_NAME_MAX = 16
+_NAME_MIN = 3
 _DEFINE_HINT = re.compile(r"所称|是指|系指|指的是|定义为")
 _TRAIL = " 　,，。、;；:："
 
@@ -92,34 +106,113 @@ def _kind_of(sentence: str, start_in_sentence: int) -> str:
     return KIND_CITE
 
 
+def detect_local_aliases(text: str) -> dict[str, str]:
+    """抽「《全称》（以下简称 简称）」，返回 简称 → 全称。"""
+    pairs: dict[str, str] = {}
+    for match in LOCAL_ALIAS.finditer(text or ""):
+        full = collapse(match.group("full"))
+        short = collapse(match.group("short"))
+        if full and short and short != full:
+            pairs[short] = full
+    return pairs
+
+
+def prepare_name_set(names: Iterable[str], ignore: Iterable[str] = ()) -> frozenset[str]:
+    """把已知法规名表预处理成集合（一次构建，多次复用）。
+
+    extract_refs 是按段落调用的，名字表几千条，每个段落重建一次会拖慢整个分析。
+    """
+    ignored = {collapse(word) for word in ignore}
+    cleaned: set[str] = set()
+    for name in names:
+        value = collapse(name or "")
+        if value and _NAME_MIN <= len(value) <= _NAME_MAX and value not in ignored:
+            cleaned.add(value)
+    return frozenset(cleaned)
+
+
+def _known_name_at(
+    text: str, position: int, names: frozenset[str], extra: frozenset[str] = frozenset()
+) -> str | None:
+    """从 position 往前看，能不能在结尾处对上一个已知法规名（取最长）。
+
+    只做「后缀命中」，不做全文正则：几千个名字逐个 finditer 太慢，
+    而引用一定是紧挨在「第 N 条」前面的。
+    """
+    window = text[max(0, position - _NAME_MAX) : position]
+    for size in range(min(len(window), _NAME_MAX), _NAME_MIN - 1, -1):
+        candidate = window[-size:]
+        if candidate in names or candidate in extra:
+            return candidate
+    return None
+
+
 def extract_refs(
     text: str,
     *,
     ignore: Iterable[str] = (),
+    names: Iterable[str] | frozenset[str] = (),
+    local_aliases: Mapping[str, str] | None = None,
     limit: int = 200,
 ) -> list[RefCandidate]:
-    """抽出一篇正文里的全部跨文档条文引用（去重）。"""
+    """抽出一篇正文里的全部跨文档条文引用（去重）。
+
+    两种写法都认：
+      《中华人民共和国增值税法》第二十条      （书名号）
+      增值税法第二十条、本条例第十条          （裸引用 / 自引用）
+    裸引用靠已知名字表做「后缀命中」，认不出的名字直接放弃 —— 宁可漏，不可错连。
+    """
     if not text:
         return []
 
     ignored = {collapse(word) for word in ignore}
+    alias_map = dict(local_aliases or {})
+    if isinstance(names, frozenset):
+        known = names
+        extra = frozenset(alias_map)
+    else:
+        known = prepare_name_set(names, ignore)
+        extra = frozenset()
+
     found: list[RefCandidate] = []
     seen: set[tuple[str, int, str]] = set()
 
-    for match in BOOK_REF.finditer(text):
-        law = clean_law(match.group("law"))
-        article = chinese_to_int(match.group("no"))
-        if not law or article is None or law in ignored:
-            continue
-        sentence = sentence_of(text, match.start(), match.end())
-        kind = _kind_of(sentence, max(0, match.start() - _sentence_start(text, match.start())))
+    def add(law: str, article: int | None, start: int, end: int) -> None:
+        if not law or article is None:
+            return
+        law = alias_map.get(law, law)
+        law = clean_law(law)
+        if not law or law in ignored:
+            return
+        sentence = sentence_of(text, start, end)
+        kind = _kind_of(sentence, max(0, start - _sentence_start(text, start)))
         key = (law, article, kind)
         if key in seen:
-            continue
+            return
         seen.add(key)
         found.append(RefCandidate(law=law, article=article, kind=kind, quote=sentence))
+
+    for match in BOOK_REF.finditer(text):
+        add(
+            clean_law(match.group("law")),
+            chinese_to_int(match.group("no")),
+            match.start(),
+            match.end(),
+        )
         if len(found) >= limit:
-            break
+            return found
+
+    if known:
+        for match in BARE_ARTICLE.finditer(text):
+            # 前面紧挨着书名号说明已经按第一种写法处理过
+            if text[max(0, match.start() - 1) : match.start()] == "》":
+                continue
+            law = _known_name_at(text, match.start(), known, extra)
+            if law is None:
+                continue
+            add(law, chinese_to_int(match.group("no")), match.start(), match.end())
+            if len(found) >= limit:
+                return found
 
     return found
 

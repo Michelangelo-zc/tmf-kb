@@ -2,8 +2,11 @@
 .venv/
 uv.lock
 
-# 运行期数据：抓下来的原始页面、生成的 Markdown、SQLite 库
+# 运行期数据：原始页面、记录、SQLite、复核队列、状态、日志（不进 git）
 data/
+logs/
+
+# 交付物 knowledge-base/ 要进 git —— 不要在这里忽略
 
 # Python
 __pycache__/

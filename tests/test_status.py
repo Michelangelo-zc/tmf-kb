@@ -25,6 +25,7 @@ def test_normalize_official_variants():
     assert normalize_official("全文废止失效") == STATUS_REPEALED
     assert normalize_official("部分失效") == STATUS_PARTIAL
     assert normalize_official("尚未生效") == STATUS_NOT_YET
+    assert normalize_official("已修改") == "已修改"
     assert normalize_official("") is None
     assert normalize_official("见公告") is None
 

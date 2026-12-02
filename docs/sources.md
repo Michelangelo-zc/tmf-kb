@@ -51,6 +51,47 @@ config/sources.yaml
 > 换域名时除了改 YAML，还要把这两处一起改（或者把它们改成从 `self.source.base_url`
 > 取，这才是彻底的做法）。
 
+### 1.2 Adapter 接口契约：每个方法负责什么
+
+所有适配器继承 `src/tmfkb/adapters/base.py` 的 `Adapter`。类属性：
+
+| 类属性 | 默认 | 作用 |
+| --- | --- | --- |
+| `key` | `""` | 必须与 `sources.yaml` 的 `adapter` 一致，也是注册表的键 |
+| `raw_suffix` | `".html"` | 列表阶段原始文件后缀；JSON 接口写 `".json"` |
+| `detail_suffix` | `".detail.html"` | 详情页另存一份时的后缀 |
+| `pages_read` | 实例属性 | `iter_items` 实际读到的页数，`crawl` 统计用 |
+
+方法分三类：**必须实现**（抽象方法）、**默认够用**、**只有需要详情页才覆盖**。
+
+| 方法 | 是否必须 | 职责 | 谁调用 |
+| --- | --- | --- | --- |
+| `iter_items(*, pages, limit=None)` | **必须**（abstract） | 按页产出 `ListItem`，每页更新 `self.pages_read`；翻到末页/空页就 `return` | `crawl_source()` |
+| `load_document(item)` | 默认够用 | 取一条条目的原始文本。默认 `GET item.url`；列表接口已经给全文时覆盖它（fgk 用 `payload`） | `crawl_source()`（无缓存时） |
+| `parse_detail(raw, *, url, item=None)` | **必须**（abstract） | 把列表阶段的原始文本解析成 `ParsedDoc`。**纯函数，不碰网络** | `crawl_source()` |
+| `body_blocks(raw)` | **必须**（abstract） | 把列表阶段的原始文本拆成 `Block` 列表；详情页缺失时的退路 | `analyze` / `render` |
+| `wants_detail()` | 默认 `False` | 是否必须额外抓一次详情页。fgk 为 `True`，safe 为 `False` | `crawl_source()`、`_fetch_detail()`、`crawl_details()` |
+| `load_detail(item)` | 默认够用 | 抓详情页原始 HTML，默认 `GET item.url` | `_fetch_detail()` |
+| `parse_detail_page(raw, *, item=None)` | 仅 `wants_detail=True` 时 | 详情页 HTML → `DetailPage(body_blocks, status, notes, warnings)` | `_fetch_detail()` |
+| `detail_blocks(raw)` | 默认够用 | 详情页 HTML → `Block` 列表；默认复用 `body_blocks(raw)` | `analyze` / `render` |
+
+三个数据类的真实字段（`base.py`）：
+
+- `ListItem`：`url`、`title`、`issue_date`、`page`、`payload`（列表接口的原始记录，
+  供 `load_document()` 直接用）。
+- `ParsedDoc`：`title`、`doc_no`、`doc_no_norm`、`issue_date`、`orgs`、`category`、
+  `index_no`、`body_text`、`attachments`、`warnings`、`status`。
+- `DetailPage`：`body_blocks`、`status`（官方效力状态，没有就 `None`）、`notes`
+  （官方注释）、`warnings`。
+
+两条容易踩的契约：
+
+1. **`parse_detail()` 和 `body_blocks()` 必须是纯函数**：只吃字符串、不读文件、
+   不发请求。这样测试才能直接喂夹具，`crawl --offline` 也才能离线重跑。
+2. **`parse_detail_page()` 只在 `wants_detail()` 为真时被调用**；如果
+   `wants_detail()` 返回 `False`，`crawl --details` 会直接报错
+   「不需要详情页（wants_detail=False）」，不要给这样的源加 `--details`。
+
 ---
 
 ## 2. `sources.yaml` 逐字段说明
@@ -379,7 +420,8 @@ def parse_detail(html: str, *, url: str) -> ParsedDoc:
   `get_list_page()` 已经帮你处理了这件事，直接用它，不要自己 `try/except`；
 - 需要登录态、Cookie、POST 的站点，用 `self.fetcher.post()` 或覆盖
   `get_list_text()`；不要绕过站点正常的鉴权；
-- 模式 B 的差异只有这几处：
+- 模式 B 的差异只有这几处（记得额外 `import json`，并从 `.base` 导入
+  `DetailPage`）：
   ```python
   def load_document(self, item: ListItem) -> str:
       # 列表接口已经给了整条记录，别再请求一次

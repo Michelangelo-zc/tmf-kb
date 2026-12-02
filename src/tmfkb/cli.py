@@ -146,7 +146,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     update.add_argument("--source", metavar="KEY", default=None, help="只更新某个数据源")
     update.add_argument("--full", action="store_true", help="全量刷新：所有详情页都重抓（约 3 小时）")
-    update.add_argument("--dry-run", action="store_true", help="预演，不写任何文件")
+    update.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="预演：不写 Markdown/索引，但仍会抓取并更新本地缓存与状态",
+    )
     update.set_defaults(handler=_cmd_update)
 
     verify = subparsers.add_parser(

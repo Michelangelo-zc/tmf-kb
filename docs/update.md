@@ -66,8 +66,9 @@ git add -A && git commit -m "每周更新 $(date +%F)"
 
 季度全量（真正重抓所有详情页）约 **3 小时**，见第 5.4 节。
 
-> 列表扫描的 20 分钟是「真的发 493 次请求」的耗时。如果列表页命中本地缓存，
-> 会快很多，但也就看不到新文件了——这是当前实现的一个坑，见第 8 节。
+> 列表扫描每周都会真实重取：`run_update()` 给 `crawl_source()` 传
+> `refresh_lists=True`，所以这 20 分钟是实打实的请求时间。详情页才按
+> `detail_path` / `refresh` 决定是否重抓，见第 8 节。
 
 ---
 
@@ -101,7 +102,7 @@ git add -A && git commit -m "每周更新 $(date +%F)"
 ── 列表扫描 safe ─────────────────────────────
 ...
 
-预演结果（未写入任何文件）：
+预演结果：
   新增 3 · 内容变化 1 · 状态变化 0 · 下架 0
   [新增] fgk/c5252024
   [新增] safe/27935
@@ -122,10 +123,12 @@ git add -A && git commit -m "每周更新 $(date +%F)"
 
 ### 3.1 预演的三个边界（当前代码）
 
-- **预演仍会抓取。** `--dry-run` 跳过的是 `_flag_missing()`、`analyze_all()`、
+- **预演仍会抓取。** 新版帮助写得很清楚：「预演：不写 Markdown/索引，但仍会抓取并
+  更新本地缓存与状态」。具体跳过的是 `_flag_missing()`、`analyze_all()`、
   `render_all()`、`build_catalog()`、`index_all()` 和更新日记；但前面的
-  `crawl_source()` 没有 dry-run 开关，**原始页面和 `data/records/` 仍会被写入**。
-  想完全不动数据，只能在预演前自己备份 `data/`，或者接受这一点。
+  `crawl_source()` 没有 dry-run 开关，会照常重取列表页、抓新页，**可能写入
+  `data/raw/` 和 `data/records/`，并且一定会更新 `data/state/`**（水位线、
+  `last_crawl_at`）。想完全不动数据，只能在预演前自己备份 `data/`，或者接受这一点。
 - **预演不判「连续 3 次没出现」。** 这一步（`_flag_missing()`）在
   `if not dry_run:` 分支里，预演不会执行。所以预演里的「下架」只反映记录集合的差集，
   不代表本周真的会有文件被标 `gone`。
@@ -140,17 +143,19 @@ git add -A && git commit -m "每周更新 $(date +%F)"
 
 ```
 ┌─ 1. 列表扫描 ──────────────────────────────────────────────┐
-│ crawl_source(pages=MAX_PAGES=1000, skip_known=not full)   │
-│   fgk：493 页 JSON；safe：28 页 HTML                       │
+│ crawl_source(pages=MAX_PAGES=1000, refresh_lists=True)     │
+│   fgk：493 页 JSON；safe：28 页 HTML（每周重取列表）        │
 │   每页受 0.5 QPS 限速；末页 404 / 空页视为到底              │
-│   新文件（或内容变化的文件）：抓详情页                      │
-│   已抓过且 content_sha256 未变：skip_known 直接跳过详情     │
+│   full 时 refresh=True、skip_known=False                    │
+│   新文件（或 full 时全部）：抓详情页                        │
+│   非 full 且内容未变：skip_known 直接跳过详情               │
 └───────────────────────────┬────────────────────────────────┘
                             ↓
-┌─ 2. 近 180 天详情刷新 ─────────────────────────────────────┐
-│ crawl_details(doc_keys=recent, refresh=True)              │
+┌─ 2. 详情刷新（日常与全量二选一）────────────────────────────┐
+│ 日常：crawl_details(doc_keys=recent, refresh=True)         │
 │   只挑 issue_date >= 今天-180 天、且已有 detail_path 的记录 │
-│   覆盖「新文件废止/修改旧文件」这类常见变化                 │
+│ 全量（--full）：crawl_details(refresh=True)                │
+│   对所有 wants_detail() 为真的源刷新全部详情                │
 └───────────────────────────┬────────────────────────────────┘
                             ↓
 ┌─ 3. 消失判定（dry-run 不执行）──────────────────────────────┐
@@ -231,7 +236,10 @@ git add -A && git commit -m "每周更新 $(date +%F)"
   - `官方标注`：站点页面上明确写了；
   - `依据废止文件推定`：库里有文件废止了它；
   - `未发现废止文件推定`：没有官方状态、也没有找到废止文件，按「现行有效」处理。
-- **`status_as_of`**：状态基准日，`analyze` 每次运行都写成**当天**。
+- **`status_as_of`**：状态基准日，语义是「这个状态**最后一次被确认**的日期」，
+  不是「本次 analyze 的日期」。`analyze` 会比较
+  `status`、`status_basis`、`expire_date`、`repealed_by`、`amended_by`：
+  全都没变就沿用上一次的 `status_as_of`；有任何一项变化才写成当天。
   它回答的是「这个结论截至哪天」。半年后有人拿它做合规判断，必须能看到这个日期。
 
 **为什么不能把推定说成官方结论？** 合规场景里最危险的一句话是「现行有效」。
@@ -261,43 +269,35 @@ git add -A && git commit -m "每周更新 $(date +%F)"
 如果官网悄悄改了它的正文或效力状态，我们看不到。季度全量的目的，
 是把这些老文件重新抓一遍，确认「页面本身没变」，而不是重算规则。
 
-### 5.4 季度全量怎么做（注意 `--full` 的当前行为）
+### 5.4 季度全量：`update --full`
 
-`tmfkb update --full` 的设计意图是「所有详情页都重抓」。但**以当前代码为准**，
-`run_update()` 在 `full=True` 时只做了两件事：
+`tmfkb update --full` 现在会真正重抓详情页：
 
-- `skip_known=False`：不再跳过「内容没变」的记录，所有列表条目都重新解析；
-- 跳过「近 180 天刷新」那一段（因为假定已经全量了）。
+- `run_update(full=True)` 把 `refresh=full` 传给 `crawl_source()`，同时把
+  `skip_known` 设为 `False`：列表条目全部重新解析，详情页也不再吃旧缓存；
+- `fgk`：`load_document()` 本身不联网（只是把列表 JSON 重新序列化），
+  额外请求集中在详情页，共 4,928 篇；
+- `safe`：原始页面本身就是详情页，`refresh=True` 会重抓 28 页列表和 559 篇详情；
+- 列表扫描后，对 `wants_detail()` 为真的源（目前是 `fgk`）再调用
+  `crawl_details(refresh=True)`，把所有详情页完整刷新一遍。
 
-它传给 `crawl_source()` 的仍然是 `refresh=False`，所以**详情页命中的还是本地缓存，
-不会重新下载**。也就是说，当前 `--full` 不会让官网上的状态变化被看到。
+耗时预算：
 
-要真正做到「所有详情页重抓」，两个源的命令不一样：
+| 源 | 量 | 耗时 |
+| --- | --- | --- |
+| `fgk` | 4,928 篇详情 | 约 2.3 小时 |
+| `safe` | 559 篇详情（含 28 页列表） | 约 20 分钟 |
+| **合计** | | **约 3 小时** |
+
+为什么需要季度全量：日常更新只刷新近 180 天发布的文件，半年前的文件详情页不会重抓；
+如果官网改了老文件的正文或效力状态，只有全量才能看到。`analyze` 只能重算已有记录，
+不能发现页面本身的变化，这是 `--full` 与日常更新的根本区别。
+
+全量只跑一条命令即可：
 
 ```bash
-# fgk：详情页是独立的一级，用 --details 全量重抓（0.5 QPS，约 2.7 小时）
-./bin/tmfkb crawl --source fgk --details --refresh
-
-# safe：没有独立的详情阶段，普通 crawl 的 load_document 就是抓详情页；
-#       --refresh 会重抓列表页和每一篇详情页（28 页 + 559 篇，约 20 分钟）
-./bin/tmfkb crawl --source safe --pages 1000 --refresh
-
-# 再重算、重渲染、重建索引
-./bin/tmfkb update
-# 或者依次：analyze → render → index
+./bin/tmfkb update --full
 ```
-
-> 注意：`crawl --source safe --details --refresh` 是**错的**。safe 适配器的
-> `wants_detail()` 是 `False`，`crawl_details()` 会直接报
-> 「不需要详情页（wants_detail=False）」并退出。`--details` 只对 fgk 这类
-> 需要额外抓详情页的源有效。
-
-顺序很重要：先重抓详情，再 `update`（或 `analyze` + `render` + `index`）。
-如果反过来，`update` 会先用旧缓存重算一遍，白跑。
-
-> 维护提示：如果以后要修 `--full`，正确做法是让 `run_update()` 在 `full=True` 时
-> 对所有 `wants_detail()` 为真的源调用 `crawl_details(refresh=True)`，
-> 而不是只把 `skip_known` 关掉。在修好之前，季度全量请用上面的命令。
 
 ---
 
@@ -488,13 +488,13 @@ git add -A && git commit -m "每周更新 $(date +%F)"
 
 直接重跑 `./bin/tmfkb update`：
 
-- 已抓的详情页有 `detail_path`，不会重复抓；
-- 列表页命中缓存时不会重新下载（这既是优点也是坑，见第 8 节）；
+- 日常更新里，已抓的详情页有 `detail_path`，不会重复抓；
+- 列表页会重新扫描（`refresh_lists=True`），不会因为中断而漏掉新文件；
 - `analyze` / `render` / `index` 都是幂等的，重跑不会产生重复条文或重复记录；
 - `data/state/` 里的水位线和 `missing` 计数会保留，不要手工删。
 
-如果只中断在「列表扫描」阶段，重跑前先确认列表缓存是不是上周的（第 8 节），
-否则会「看起来跑完了，但没有新文件」。
+如果中断在「列表扫描」阶段，重跑会从第 1 页重新扫；已经抓过的详情页仍然跳过，
+不会把整轮工作重做一遍。
 
 ---
 
@@ -502,55 +502,71 @@ git add -A && git commit -m "每周更新 $(date +%F)"
 
 这一节是读代码时核对出来的，不是设计文档里的说法。第一次接手请务必看完。
 
-### 8.1 列表页有缓存，`update` 默认不会重新下载列表
+### 8.1 列表必须重取，详情才走缓存（`refresh_lists`）
 
-`Adapter.get_list_text()` 在 `store` 存在且 `refresh=False` 时，直接读
-`data/raw/<源>/lists/` 下的缓存。`run_update()` 传给 `crawl_source()` 的是
-`refresh=False`，所以**第二次以后的 `update` 会重放上周的列表快照**，
-上游这周新发布的文件不会出现。
+`crawl_source()` 新增了 `refresh_lists: bool = False` 参数；它把值写到
+`adapter.refresh_lists`，`Adapter.get_list_text()` 的缓存条件变成：
 
-每周跑之前，删掉列表缓存即可（它只是缓存，删了会重新下载，不影响记录）：
-
-```bash
-rm -rf data/raw/fgk/lists data/raw/safe/lists
-./bin/tmfkb update
+```python
+if self.store is not None and not self.refresh and not self.refresh_lists:
+    # 只有「不强制刷新」且「不强制刷新列表」时才读 data/raw/<源>/lists/
 ```
 
-或者只强制刷新一个源：
+`run_update()` 现在固定传 `refresh_lists=True`，所以**每周 `update` 都会重新请求
+列表页**（fgk 493 页、safe 28 页），上游新发布的文件一定能被发现；
+详情页不受这个参数影响，仍由 `refresh` / `detail_path` 决定是否重抓。
 
-```bash
-rm -rf data/raw/fgk/lists
-./bin/tmfkb update --source fgk
-```
+设计意图：
 
-不要用 `crawl --refresh` 来刷新列表：那会连详情页一起重抓（fgk 约 2.7 小时）。
-如果以后要修，正确做法是给 `crawl_source()` 增加一个只刷新列表的参数，
-而不是把 `refresh=True` 整个传下去。
+- **列表是发现新文件的唯一入口**，必须每周重取，缓存它等于闭眼更新；
+- **详情页体积大、变化少**，日常只刷新近 180 天，季度 `--full` 才全部重抓；
+- 两个开关分开，才能做到「列表每周重取、详情按需重抓」，不会为了看新文件
+  把 4,928 篇详情全部重抓一遍。
 
-### 8.2 `--full` 不会重抓详情页
+手动跑 `crawl` 时 `refresh_lists` 还是默认的 `False`，列表页仍会走缓存；
+要强制重取列表，用 `update`，或者用 `crawl --refresh`（它会把详情页也一起重抓）。
 
-见 5.4：它只关掉 `skip_known`，详情页仍走缓存。季度全量：
+### 8.2 `--full` 会重抓详情页
 
-- fgk：`crawl --source fgk --details --refresh`
-- safe：`crawl --source safe --pages 1000 --refresh`
+`run_update(full=True)` 会把 `refresh=full` 传给 `crawl_source()`，同时
+`skip_known=False`；列表扫描结束后，还会对 `wants_detail()` 为真的源
+（目前是 fgk）调用 `crawl_details(refresh=True)`，把所有详情页完整刷新一遍。
 
-### 8.3 `--dry-run` 仍会写 `data/`
+- `fgk`：`load_document()` 不联网（只是把列表 JSON 重新序列化），
+  额外请求来自详情页，共 4,928 篇；
+- `safe`：原始页面本身就是详情页，`refresh=True` 会重抓 559 篇。
 
-见 3.1：它只跳过 Markdown/索引/日记，不跳过抓取。不要把它当成「零副作用」。
+耗时与适用场景见 5.4：合计约 3 小时，季度跑一次即可。
 
-### 8.4 `status_as_of` 会让每周的 diff 看起来很大
+### 8.3 `--dry-run` 仍会抓取并写本地缓存/状态
 
-`analyze` 每次把 `status_as_of` 写成当天，而它会被渲染进每篇 Markdown 的 front matter。
-所以每周 `update` 后，**几乎所有 md 都会有改动**，但多数只是
-`status_as_of` 这一行日期变了。
+新版帮助的原文是：「预演：不写 Markdown/索引，但仍会抓取并更新本地缓存与状态」。
+它跳过的是 `_flag_missing()`、`analyze_all()`、`render_all()`、`build_catalog()`、
+`index_all()` 和更新日记；前面的 `crawl_source()` 照样重取列表、抓新页，
+**可能写入 `data/raw/` 和 `data/records/`，并且一定会更新 `data/state/`**。
+不要把它当成零副作用；要完全不动数据，先备份 `data/`。
+
+以 `./bin/tmfkb update --help` 的这句为准；如果终端里的预演标题措辞不同，
+那是打印文案没跟上，行为不变。
+
+### 8.4 `status_as_of` 只在状态变化时更新
+
+`status_as_of` 的语义是「这个状态**最后一次被确认**的日期」，不是「本次 analyze
+的日期」。`analyze` 会比较 `status`、`status_basis`、`expire_date`、`repealed_by`、
+`amended_by`：全都没变就沿用上一次的值，有任何一项变化才写成当天。
+
+这样设计的意图是：**只让真正的状态变化进 diff**。否则每周跑一次 `update`，
+5,000 多个文件的 front matter 都会因为日期变化而重写，真正的变更反而被淹掉。
+现在每周的 diff 应该只包含真正的新增、内容变化和状态变化。
 
 提交前看 diff 时，重点看：
 
 - `knowledge-base/索引/更新记录.md` 的「新增 / 内容变化 / 状态变化 / 下架」；
-- 正文部分的 `git diff`（排除 front matter 的日期）；
+- 正文部分的 `git diff`；
 - `git diff --stat` 里是否有异常大的单文件改动。
 
-不要因为「改了五千个文件」就以为出事了；也不要因此跳过 review。
+如果某周 diff 异常大，优先怀疑真的有内容变化（或刚跑过 `--full`），
+而不是 `status_as_of` 在刷日期。
 
 ---
 
@@ -595,6 +611,11 @@ git diff knowledge-base/索引/更新记录.md   # 本周到底新增/变化/下
 `knowledge-base/索引/` 也是生成物，但它属于交付物的一部分（导航、CSV、更新日记），
 所以一并提交；需要重建时随时 `./bin/tmfkb catalog`。
 
+> 注意：`knowledge-base/` 下除 `README.md` 和 `索引/` 之外的 Markdown 都由 `render`
+> 生成；`render` 会删除「不再对应任何记录」的文件。不要手工放文件或直接改正文，
+> 否则下次渲染会被覆盖/清理。要改内容，改原始页面解析或 `analyze` 规则，
+> 让生成链路产出正确结果。
+
 ---
 
 ## 10. 一周检查清单
@@ -602,11 +623,9 @@ git diff knowledge-base/索引/更新记录.md   # 本周到底新增/变化/下
 - [ ] `git status --short` 干净（或已确认遗留改动）
 - [ ] `./bin/tmfkb doctor` 无 FAIL
 - [ ] （可选）`./bin/tmfkb doctor --network` 两个源都可达
-- [ ] 清理列表缓存：`rm -rf data/raw/fgk/lists data/raw/safe/lists`
 - [ ] `./bin/tmfkb update --dry-run`，确认「新增/内容变化」符合预期
 - [ ] `./bin/tmfkb update`，记下用时和失败数
 - [ ] 看 `knowledge-base/索引/更新记录.md` 的本周段落
 - [ ] `./bin/tmfkb verify` 退出码 0
 - [ ] `git add -A && git commit -m "每周更新 $(date +%F)"`
-- [ ] 每季度：fgk `crawl --source fgk --details --refresh`；safe
-      `crawl --source safe --pages 1000 --refresh`；再跑一次 `update`（见 5.4）
+- [ ] 每季度：`./bin/tmfkb update --full`（约 3 小时，见 5.4）
