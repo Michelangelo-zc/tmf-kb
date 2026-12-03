@@ -8,6 +8,9 @@
     按状态.md       现行有效 / 已废止 / 尚未生效分开列
     条文引用.csv    条文级双向引用的完整明细
     条文引用.md     引用最多的文件、以及还没解析出来的引用
+    附件索引.csv    每个附件的提取状态与本地路径
+    废止清单.csv    从附件里解析出的逐条废止记录（含回连结果）
+    废止清单.md     废止清单的覆盖情况与未回连条目
 
 索引是**派生数据**，随时可以由 `tmfkb index` 重建，不进人工维护。
 """
@@ -39,6 +42,39 @@ CLAUSE_COLUMNS = (
     "quote",
 )
 
+ATTACHMENT_COLUMNS = (
+    "doc_id",
+    "doc_title",
+    "name",
+    "ext",
+    "url",
+    "md_path",
+    "extracted",
+    "method",
+    "chars",
+    "tables",
+    "rows",
+    "catalog_entries",
+    "bytes",
+    "sha256",
+)
+
+REPEAL_COLUMNS = (
+    "from_id",
+    "from_title",
+    "attachment",
+    "row",
+    "title",
+    "doc_no",
+    "scope",
+    "kind",
+    "articles",
+    "target_id",
+    "target_title",
+    "match",
+    "confidence",
+)
+
 CATALOG_COLUMNS = (
     "id",
     "title",
@@ -58,6 +94,9 @@ CATALOG_COLUMNS = (
     "cited_by",
     "article_count",
     "body_chars",
+    "attachments",
+    "attachments_extracted",
+    "repeal_entries",
     "review",
 )
 
@@ -67,6 +106,9 @@ class CatalogStats:
     documents: int = 0
     clause_refs: int = 0
     unresolved: int = 0
+    attachments: int = 0
+    repeal_entries: int = 0
+    repeal_resolved: int = 0
     files: list[Path] = field(default_factory=list)
     elapsed_s: float = 0.0
 
@@ -82,6 +124,7 @@ def build_catalog(config: AppConfig, *, out: TextIO | None = None) -> CatalogSta
     cited_by = _reverse_refs(records)
     index_dir = config.paths.kb_index_dir
     stats = CatalogStats(documents=len(records))
+    stats.attachments = sum(len(r.get("attachments") or []) for r in records.values())
 
     rows = [_row(record, cited_by) for _, record in sorted(records.items())]
     stats.files.append(_write_csv(index_dir / "全部文件.csv", rows))
@@ -111,9 +154,25 @@ def build_catalog(config: AppConfig, *, out: TextIO | None = None) -> CatalogSta
         _write(index_dir / "条文引用.md", _render_refs_md(refs, records))
     )
 
+    attachment_rows = _attachment_rows(records)
+    stats.files.append(
+        _write_csv(index_dir / "附件索引.csv", attachment_rows, fieldnames=ATTACHMENT_COLUMNS)
+    )
+    repeal_rows = _repeal_rows(records)
+    stats.repeal_entries = len(repeal_rows)
+    stats.repeal_resolved = sum(1 for row in repeal_rows if row["target_id"])
+    stats.files.append(
+        _write_csv(index_dir / "废止清单.csv", repeal_rows, fieldnames=REPEAL_COLUMNS)
+    )
+    stats.files.append(
+        _write(index_dir / "废止清单.md", _render_repeals_md(repeal_rows, records))
+    )
+
     print(
         f"索引：{stats.documents} 篇 · 条文引用 {stats.clause_refs} 条"
-        f"（未解析 {stats.unresolved} 条）→ {_relative(index_dir, config.paths.root)}",
+        f"（未解析 {stats.unresolved} 条）· 附件 {stats.attachments} 个"
+        f" · 废止清单 {stats.repeal_entries} 条（回连 {stats.repeal_resolved}）"
+        f"→ {_relative(index_dir, config.paths.root)}",
         file=stream,
     )
     for path in stats.files:
@@ -163,6 +222,15 @@ def _row(record: dict[str, Any], cited_by: dict[str, int]) -> dict[str, Any]:
         "cited_by": cited_by.get(record.get("doc_key") or "", 0),
         "article_count": record.get("article_count") or 0,
         "body_chars": record.get("body_chars") or 0,
+        "attachments": len(record.get("attachments") or []),
+        "attachments_extracted": sum(
+            1
+            for item in record.get("attachments") or []
+            if (item.get("extract") or {}).get("extracted")
+        ),
+        "repeal_entries": len(
+            [e for e in record.get("repeal_entries") or [] if e.get("target_key")]
+        ),
         "review": "是" if record.get("review") else "",
     }
 
@@ -346,6 +414,126 @@ def _unresolved_rank(records: dict[str, dict[str, Any]]) -> list[tuple[str, int]
             if law:
                 counts[law] = counts.get(law, 0) + 1
     return sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+
+
+def _attachment_rows(records: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for doc_key, record in sorted(records.items()):
+        for item in record.get("attachments") or []:
+            detail = item.get("extract") or {}
+            rows.append(
+                {
+                    "doc_id": doc_key,
+                    "doc_title": record.get("title") or "",
+                    "name": item.get("name") or "",
+                    "ext": item.get("ext") or "",
+                    "url": item.get("url") or "",
+                    "md_path": item.get("md_path") or "",
+                    "extracted": "是" if detail.get("extracted") else "",
+                    "method": detail.get("method") or "",
+                    "chars": detail.get("chars") or 0,
+                    "tables": detail.get("tables") or 0,
+                    "rows": detail.get("rows") or 0,
+                    "catalog_entries": detail.get("catalog_entries") or 0,
+                    "bytes": item.get("bytes") or 0,
+                    "sha256": item.get("sha256") or "",
+                }
+            )
+    return rows
+
+
+def _repeal_rows(records: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for doc_key, record in sorted(records.items()):
+        for entry in record.get("repeal_entries") or []:
+            rows.append(
+                {
+                    "from_id": doc_key,
+                    "from_title": record.get("title") or "",
+                    "attachment": entry.get("attachment_name") or "",
+                    "row": entry.get("row") or "",
+                    "title": entry.get("title") or "",
+                    "doc_no": entry.get("doc_no") or "",
+                    "scope": entry.get("scope") or "",
+                    "kind": entry.get("kind") or "",
+                    "articles": "、".join(str(a) for a in entry.get("articles") or []),
+                    "target_id": entry.get("target_key") or "",
+                    "target_title": entry.get("target_title") or "",
+                    "match": entry.get("match") or "",
+                    "confidence": entry.get("confidence") or "",
+                }
+            )
+    return rows
+
+
+def _render_repeals_md(
+    rows: list[dict[str, Any]], records: dict[str, dict[str, Any]]
+) -> str:
+    resolved = [row for row in rows if row["target_id"]]
+    by_source: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        by_source.setdefault(row["from_id"].split("/")[0], []).append(row)
+
+    lines = [
+        "# 附件废止清单",
+        "",
+        f"从附件中解析出 **{len(rows)}** 条废止记录，回连到库内文件 **{len(resolved)}** 条。",
+        "",
+        "回连只认「文号完全一致」或「标题完全一致」，不做相似度猜测；"
+        "未回连的多是库里没有收录的老文件。完整明细见 `废止清单.csv`。",
+        "",
+        "## 按来源",
+        "",
+        "| 来源 | 条目 | 回连 |",
+        "| --- | --- | --- |",
+    ]
+    for source, items in sorted(by_source.items()):
+        hit = sum(1 for item in items if item["target_id"])
+        lines.append(f"| {source} | {len(items)} | {hit} |")
+    lines.append("")
+
+    lines.extend(
+        [
+            "## 清单最多的公告",
+            "",
+            "| 公告 | 条目 | 回连 |",
+            "| --- | --- | --- |",
+        ]
+    )
+    per_doc: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        per_doc.setdefault(row["from_id"], []).append(row)
+    for doc_key, items in sorted(per_doc.items(), key=lambda kv: -len(kv[1]))[:20]:
+        record = records.get(doc_key) or {}
+        hit = sum(1 for item in items if item["target_id"])
+        lines.append(
+            f"| [{_cell(record.get('title') or doc_key)}]({_md_link(record)}) | "
+            f"{len(items)} | {hit} |"
+        )
+    lines.append("")
+
+    unresolved = [row for row in rows if not row["target_id"]]
+    if unresolved:
+        lines.extend(
+            [
+                "## 未回连条目（前 50 条）",
+                "",
+                "| 公告 | 标题 | 文号 |",
+                "| --- | --- | --- |",
+            ]
+        )
+        for row in unresolved[:50]:
+            lines.append(
+                f"| {_cell(_short(row['from_title']))} | {_cell(_short(row['title']))} | "
+                f"{_cell(row['doc_no'] or '-')} |"
+            )
+        lines.append("")
+    return "\n".join(lines)
+
+
+def _short(text: str, limit: int = 40) -> str:
+    text = (text or "").strip()
+    return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
 # ── 写文件 ───────────────────────────────────────────────────

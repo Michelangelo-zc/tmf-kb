@@ -22,7 +22,7 @@ from pathlib import Path
 from .errors import TmfkbError
 
 #: 当前 schema 版本，写在 PRAGMA user_version 里
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 _DDL = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -84,14 +84,44 @@ CREATE INDEX IF NOT EXISTS idx_document_docno ON document(doc_no_norm);
 CREATE INDEX IF NOT EXISTS idx_document_status ON document(status);
 
 CREATE TABLE IF NOT EXISTS attachment (
-    id      INTEGER PRIMARY KEY AUTOINCREMENT,
-    doc_key TEXT NOT NULL,
-    name    TEXT,
-    url     TEXT,
-    ext     TEXT
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    doc_key       TEXT NOT NULL,
+    name          TEXT,
+    url           TEXT,
+    ext           TEXT,
+    local_path    TEXT,           -- data/attachments/… 原件
+    md_path       TEXT,           -- knowledge-base/附件/… 提取后的 Markdown
+    sha256        TEXT,
+    bytes         INTEGER,
+    extracted     INTEGER DEFAULT 0,
+    method        TEXT,           -- pdf/docx/xlsx/xls/doc/none
+    chars         INTEGER DEFAULT 0,
+    pages         INTEGER DEFAULT 0,
+    tables        INTEGER DEFAULT 0,
+    rows          INTEGER DEFAULT 0,
+    fetched_at    TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_attachment_doc ON attachment(doc_key);
+
+CREATE TABLE IF NOT EXISTS repeal_entry (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    from_key         TEXT NOT NULL,   -- 公告（废止清单的发布者）
+    attachment_index INTEGER,
+    attachment_name  TEXT,
+    row_no           INTEGER,
+    title            TEXT,
+    doc_no           TEXT,
+    scope            TEXT,
+    kind             TEXT,            -- full / partial
+    articles         TEXT,            -- JSON 数组：被废止的条号
+    target_key       TEXT,            -- 回连到的文档，NULL = 未解析
+    match_method     TEXT,            -- doc_no / title / none
+    confidence       REAL
+);
+
+CREATE INDEX IF NOT EXISTS idx_repeal_from ON repeal_entry(from_key);
+CREATE INDEX IF NOT EXISTS idx_repeal_target ON repeal_entry(target_key);
 
 CREATE TABLE IF NOT EXISTS relation (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -151,6 +181,7 @@ CREATE TABLE IF NOT EXISTS run (
 _DROP_ORDER = (
     # v1 遗留的 FTS5 索引（虚拟表 + 影子表），不清掉会永久占着一百多兆
     "document_fts",
+    "repeal_entry",
     "attachment",
     "clause_ref",
     "relation",

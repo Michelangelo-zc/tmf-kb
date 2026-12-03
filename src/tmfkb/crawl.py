@@ -203,6 +203,7 @@ def crawl_source(
             record["warnings"] = _merge_warnings(record.get("warnings"), detail_page.warnings)
 
         _carry_over(record, known)
+        _merge_attachments(record, known)
         _flag_if_gone(record, state)
 
         previous = known
@@ -456,8 +457,39 @@ DERIVED_KEYS = (
     "quality",
     "review",
     "analyzed_at",
+    "repeal_entries",
+    "repeal_catalogs",
+    "attachments_checked_at",
     "gone",
 )
+
+
+def _merge_attachments(record: dict, previous: dict | None) -> None:
+    """重抓时把附件的本地缓存信息按 URL 接回来。
+
+    页面解析只产出 `{name, url, ext}`；本地路径、sha256、提取结果都是
+    attachments 阶段补上的。如果不接回来，每周 crawl 一次就会把
+    「附件已提取」这件事全部抹掉，Markdown 链接也跟着消失。
+    """
+    if not previous:
+        return
+    if previous.get("content_sha256") != record.get("content_sha256"):
+        return
+    old = previous.get("attachments") or []
+    by_exact: dict[tuple, dict] = {}
+    by_url: dict[str, dict] = {}
+    for item in old:
+        by_exact[(item.get("url"), item.get("name"))] = item
+        by_url.setdefault(item.get("url") or "", item)
+    for item in record.get("attachments") or []:
+        match = by_exact.get((item.get("url"), item.get("name"))) or by_url.get(
+            item.get("url") or ""
+        )
+        if not match:
+            continue
+        for key in ("local_path", "md_path", "sha256", "bytes", "fetched_at", "extract"):
+            if key in match and key not in item:
+                item[key] = match[key]
 
 
 def _flag_if_gone(record: dict, state) -> None:

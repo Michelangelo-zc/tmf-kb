@@ -323,6 +323,23 @@ class SourceConfig:
 
 
 @dataclass(frozen=True)
+class AttachmentConfig:
+    """附件抓取与转文本的参数。
+
+    附件是 URL 形式挂在正文里的，不下载就永远读不到内容。这一组参数
+    控制「抓多大、渲染多少行、老式 .doc 用谁转」——都是运行期策略，
+    不是站点地址，所以不放进 sources.yaml。
+    """
+
+    #: 单个附件体积上限。超过就跳过并记一条警告，不硬拽。
+    max_bytes: int = 50 * 1024 * 1024
+    #: 一个表格最多渲染多少行。车型目录能有几万行，全渲染会把 Markdown 撑爆。
+    max_rows: int = 5000
+    #: .doc / .wps 的转换器：auto 按平台挑（soffice → textutil）；none 表示不转
+    doc_converter: str = "auto"
+
+
+@dataclass(frozen=True)
 class Aliases:
     """法规简称表。
 
@@ -349,6 +366,7 @@ class AppConfig:
     http: HttpConfig
     sources: tuple[SourceConfig, ...] = field(default_factory=tuple)
     aliases: Aliases = field(default_factory=Aliases.empty)
+    attachments: AttachmentConfig = field(default_factory=AttachmentConfig)
 
     def enabled_sources(self) -> tuple[SourceConfig, ...]:
         return tuple(s for s in self.sources if s.enabled)
@@ -362,6 +380,31 @@ class AppConfig:
 
 
 # ── 各段解析 ─────────────────────────────────────────────────
+
+
+DOC_CONVERTERS = ("auto", "soffice", "textutil", "none")
+
+
+def _load_attachments(node: _Node | None) -> AttachmentConfig:
+    """附件参数全部可省略；只填想改的那几项。"""
+    if node is None:
+        return AttachmentConfig()
+
+    max_bytes = node.integer(
+        "max_bytes", minimum=1024 * 1024, maximum=500 * 1024 * 1024, required=False
+    )
+    max_rows = node.integer("max_rows", minimum=100, maximum=200000, required=False)
+    converter = node.string("doc_converter", required=False) or "auto"
+    if converter not in DOC_CONVERTERS:
+        node.fail_field(
+            "doc_converter",
+            f"取值非法：{converter!r}（允许：{', '.join(DOC_CONVERTERS)}）",
+        )
+    return AttachmentConfig(
+        max_bytes=int(max_bytes) if max_bytes is not None else AttachmentConfig.max_bytes,
+        max_rows=int(max_rows) if max_rows is not None else AttachmentConfig.max_rows,
+        doc_converter=converter,
+    )
 
 
 def _load_aliases(path: Path, display: str) -> Aliases:
@@ -584,10 +627,10 @@ def load_app_config(
     app_path = cfg_dir / "app.yaml"
     app_node = _Node(load_yaml(app_path, display=display(app_path)), display(app_path))
 
-    unknown_top = sorted(set(app_node.data) - {"paths", "http"})
+    unknown_top = sorted(set(app_node.data) - {"paths", "http", "attachments"})
     if unknown_top:
         app_node.fail(
-            f"出现未知配置段 {', '.join(unknown_top)}（允许：paths、http）"
+            f"出现未知配置段 {', '.join(unknown_top)}（允许：paths、http、attachments）"
         )
 
     paths_node = app_node.child("paths")
@@ -617,6 +660,9 @@ def load_app_config(
     assert http_node is not None
     http_cfg = _load_http(http_node)
 
+    attachments_node = app_node.child("attachments", required=False)
+    attachments_cfg = _load_attachments(attachments_node)
+
     alias_path = cfg_dir / ALIAS_FILE
     aliases = _load_aliases(alias_path, display(alias_path))
 
@@ -630,4 +676,10 @@ def load_app_config(
         kb_dir=kb_dir,
     )
 
-    return AppConfig(paths=paths, http=http_cfg, sources=sources, aliases=aliases)
+    return AppConfig(
+        paths=paths,
+        http=http_cfg,
+        sources=sources,
+        aliases=aliases,
+        attachments=attachments_cfg,
+    )

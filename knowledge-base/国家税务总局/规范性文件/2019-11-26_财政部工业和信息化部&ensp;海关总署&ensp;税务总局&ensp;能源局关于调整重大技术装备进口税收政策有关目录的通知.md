@@ -36,12 +36,24 @@ attachments:
 - name: 国家支持发展的重大技术装备和产品目录（2019年修订）.pdf
   url: https://fgk.chinatax.gov.cn/zcfgk/c102416/c5202264/5202264/files/国家支持发展的重大技术装备和产品目录（2019年修订）.pdf
   ext: pdf
+  md_path: 附件/国家税务总局/c5202264-01-国家支持发展的重大技术装备和产品目录（2019年修订）.md
+  extracted: true
+  method: pdf
+  catalog_entries: null
 - name: 重大技术装备和产品进口关键零部件、原材料商品目录（2019年修订）.pdf
   url: https://fgk.chinatax.gov.cn/zcfgk/c102416/c5202264/5202264/files/重大技术装备和产品进口关键零部件、原材料商品目录（2019年修订）.pdf
   ext: pdf
+  md_path: 附件/国家税务总局/c5202264-02-重大技术装备和产品进口关键零部件、原材料商品目录（2019年修订）.md
+  extracted: true
+  method: pdf
+  catalog_entries: null
 - name: 进口不予免税的重大技术装备和产品目录（2019年修订）.pdf
   url: https://fgk.chinatax.gov.cn/zcfgk/c102416/c5202264/5202264/files/进口不予免税的重大技术装备和产品目录（2019年修订）.pdf
   ext: pdf
+  md_path: 附件/国家税务总局/c5202264-03-进口不予免税的重大技术装备和产品目录（2019年修订）.md
+  extracted: true
+  method: pdf
+  catalog_entries: null
 cites: []
 cited_by: []
 changes: []
@@ -80,9 +92,9 @@ warnings: []
 
 ## 附件
 
-- [国家支持发展的重大技术装备和产品目录（2019年修订）.pdf](https://fgk.chinatax.gov.cn/zcfgk/c102416/c5202264/5202264/files/国家支持发展的重大技术装备和产品目录（2019年修订）.pdf)（pdf）
-- [重大技术装备和产品进口关键零部件、原材料商品目录（2019年修订）.pdf](https://fgk.chinatax.gov.cn/zcfgk/c102416/c5202264/5202264/files/重大技术装备和产品进口关键零部件、原材料商品目录（2019年修订）.pdf)（pdf）
-- [进口不予免税的重大技术装备和产品目录（2019年修订）.pdf](https://fgk.chinatax.gov.cn/zcfgk/c102416/c5202264/5202264/files/进口不予免税的重大技术装备和产品目录（2019年修订）.pdf)（pdf）
+- [国家支持发展的重大技术装备和产品目录（2019年修订）.pdf](../../附件/国家税务总局/c5202264-01-国家支持发展的重大技术装备和产品目录（2019年修订）.md)（pdf） · 已提取 · [原件](https://fgk.chinatax.gov.cn/zcfgk/c102416/c5202264/5202264/files/国家支持发展的重大技术装备和产品目录（2019年修订）.pdf)
+- [重大技术装备和产品进口关键零部件、原材料商品目录（2019年修订）.pdf](../../附件/国家税务总局/c5202264-02-重大技术装备和产品进口关键零部件、原材料商品目录（2019年修订）.md)（pdf） · 已提取 · [原件](https://fgk.chinatax.gov.cn/zcfgk/c102416/c5202264/5202264/files/重大技术装备和产品进口关键零部件、原材料商品目录（2019年修订）.pdf)
+- [进口不予免税的重大技术装备和产品目录（2019年修订）.pdf](../../附件/国家税务总局/c5202264-03-进口不予免税的重大技术装备和产品目录（2019年修订）.md)（pdf） · 已提取 · [原件](https://fgk.chinatax.gov.cn/zcfgk/c102416/c5202264/5202264/files/进口不予免税的重大技术装备和产品目录（2019年修订）.pdf)
 
 ---
 

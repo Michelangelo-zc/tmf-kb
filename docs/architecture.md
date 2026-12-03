@@ -31,6 +31,7 @@
 | 模块 | 职责 | 谁调用它 |
 | --- | --- | --- |
 | `paths.py` | 项目根、各目录在哪 | 所有模块 |
+| `attachments/` | 附件下载、提取、废止清单解析、附件 Markdown | `analyze` / `render` / `update` |
 | `config.py` | 读 `app.yaml` / `sources.yaml` / `aliases.yaml` 并校验 | `cli`、`doctor` |
 | `net.py` | 限速、重试、编码、单页体积上限 | 适配器 |
 | `store.py` | 原始页面落盘、JSONL 记录合并 | crawl、analyze、render |

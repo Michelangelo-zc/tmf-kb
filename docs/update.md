@@ -61,8 +61,9 @@ git add -A && git commit -m "每周更新 $(date +%F)"
 | 列表扫描 `safe` | 28 页 × 2 秒 | ≈ 1 分钟 | 第 29 页 404 即到底 |
 | 新增文件抓详情 | 每周几十篇 × 2 秒 | 几分钟 | `fgk` 必须抓详情；`safe` 抓详情就是它的列表流程 |
 | 近 180 天详情刷新 | 几百篇 × 2 秒 | ≈ 10~20 分钟 | 只刷新已有 `detail_path` 的记录 |
+| 附件（P0） | 新增附件 × 2 秒 + 提取 | 首次 30~60 分钟，之后几分钟 | 已缓存的只读 sidecar，不重下 |
 | analyze / render / catalog / index | 5487 篇（当前） | 几分钟 | 纯本地，不联网 |
-| **合计** | | **30~40 分钟** | `update.py` 文件头写的就是这个量级 |
+| **合计** | | **30~40 分钟**（首次含附件则 1~1.5 小时） | `update.py` 文件头写的就是这个量级 |
 
 季度全量（真正重抓所有详情页）约 **3 小时**，见第 5.4 节。
 
@@ -168,8 +169,15 @@ git add -A && git commit -m "每周更新 $(date +%F)"
 │ _diff(before, after) → 新增 / 内容变化 / 状态变化 / 下架    │
 └───────────────────────────┬────────────────────────────────┘
                             ↓
+┌─ 4.5 附件（P0）────────────────────────────────────────────┐
+│ fetch_attachments(mode="p0")                               │
+│   只给新附件发请求；已缓存的直接读 sidecar                  │
+│   PDF/Word/Excel → data/attachments/ + 解析结果             │
+└───────────────────────────┬────────────────────────────────┘
+                            ↓
 ┌─ 5. 规则重算 ──────────────────────────────────────────────┐
 │ analyze_all()：字段抽取、条文切分、关系、条文引用、状态推导 │
+│   附件里的废止清单 → repeal_entries → 目标文件状态          │
 │   产出 status / status_basis / status_as_of / clause_refs  │
 │   产出 quality / review / article_count                     │
 └───────────────────────────┬────────────────────────────────┘
@@ -199,6 +207,7 @@ git add -A && git commit -m "每周更新 $(date +%F)"
 | 2 | `crawl.crawl_details()` | 记录的 `detail_path`、`detail_sha256`、`status_official`、`notes` |
 | 3 | `update._flag_missing()` | `state.docs[].missing` / `gone`、`state/events.jsonl` 的 `gone` 事件 |
 | 4 | `update._diff()` | 内存里的 `UpdateStats`（不落盘） |
+| 4.5 | `attachments.fetch_attachments()` | `data/attachments/`、记录的 `attachments[].extract` |
 | 5 | `analyze.analyze_all()` | `status*`、`clause_refs`、`relations`、`quality`、`review` |
 | 6 | `render.render_all()` | `knowledge-base/<站点>/<层级>/*.md` |
 | 7 | `catalog.build_catalog()`、`index.index_all()` | `knowledge-base/索引/`、`data/tmfkb.sqlite3` |
@@ -262,6 +271,20 @@ git add -A && git commit -m "每周更新 $(date +%F)"
 `changes`、`repealed_by`、`amended_by`、`expire_date` 都是同一次推导的产物：
 `changes` 记录「哪天、被谁、因为什么」废止/修改；`repealed_by` 是第一个废止它的文件；
 `amended_by` 是所有修改过它的文件。
+
+### 5.2.1 附件废止目录
+
+「关于公布废止目录的公告」正文通常只有一句话，真正的清单在附件里。
+`attachments` 阶段把附件下载、解析成 `repeal_entries`，`analyze` 再把它转成
+指向目标文件的 `IncomingRef`：
+
+- `kind=repeals`（全文）→ 目标 `已废止`，失效日期取公告生效日；
+- `kind=repeals_partial`（部分条款）→ 目标 `部分失效`，**不写失效日期**；
+- 目标若已有官方状态，仍以官方为准（官方 > 推定）。
+
+`status_basis` 仍然是 `依据废止文件推定`，但 `changes[].evidence` 会写明
+「《公告》附件《目录》第 N 行」，能一直追溯到附件原文。详见
+[`attachments.md`](attachments.md)。
 
 ### 5.3 为什么 `analyze` 每次都全量重算，却还需要季度全量
 

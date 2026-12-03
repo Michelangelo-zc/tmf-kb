@@ -81,6 +81,7 @@ def test_ensure_creates_all_dirs(tmp_path):
         "reviews",
         "state",
         "logs",
+        "attachments",
     }
     assert paths.raw_dir.is_dir()
     assert paths.kb_dir.is_dir()
@@ -112,6 +113,7 @@ def test_required_dirs_keys(tmp_path):
         "reviews",
         "state",
         "logs",
+        "attachments",
         "db_parent",
     }
     assert dirs["kb"] == paths.kb_dir

@@ -51,3 +51,21 @@ http:
   # （公司网络通常就是这么配的，先不用填）。
   # 需要写死时填完整地址，例如：proxy: "http://proxy.tmf.corp:8080"
   proxy: ""
+
+attachments:
+  # 附件不是网页，是挂在正文里的 PDF/Word/Excel；不下载就永远读不到内容。
+  # 这一组只管「抓多大、渲染多少行、老式 .doc 用谁转」，站点地址仍然只在
+  # sources.yaml 里。详见 docs/attachments.md。
+
+  # 单个附件体积上限（字节）。50 MiB。超过就跳过并记警告，不硬拽。
+  max_bytes: 52428800
+
+  # 单个表格最多渲染多少行。车型目录能有几万行，全渲染会把 Markdown 撑爆。
+  max_rows: 5000
+
+  # .doc / .wps 的转换器：
+  #   auto     macOS 用 textutil（系统自带），其余平台找 soffice/LibreOffice
+  #   soffice  只用 LibreOffice（Windows 建议装一个，转换质量最稳）
+  #   textutil 只用 macOS 的 textutil
+  #   none     不转换，.doc 标成「未提取」
+  doc_converter: auto

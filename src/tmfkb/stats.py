@@ -22,6 +22,11 @@ from .errors import TmfkbError
 class Stats:
     documents: int = 0
     attachments: int = 0
+    attachments_extracted: int = 0
+    attachments_md: int = 0
+    attachments_bytes: int = 0
+    repeal_entries: int = 0
+    repeal_resolved: int = 0
     relations: int = 0
     clause_refs: int = 0
     clause_resolved: int = 0
@@ -56,6 +61,19 @@ def collect(config: AppConfig) -> Stats:
         stats = Stats()
         stats.documents = _scalar(conn, "SELECT COUNT(*) FROM document")
         stats.attachments = _scalar(conn, "SELECT COUNT(*) FROM attachment")
+        stats.attachments_extracted = _scalar(
+            conn, "SELECT COUNT(*) FROM attachment WHERE extracted = 1"
+        )
+        stats.attachments_md = _scalar(
+            conn, "SELECT COUNT(*) FROM attachment WHERE md_path IS NOT NULL"
+        )
+        stats.attachments_bytes = _scalar(
+            conn, "SELECT COALESCE(SUM(bytes),0) FROM attachment"
+        )
+        stats.repeal_entries = _scalar(conn, "SELECT COUNT(*) FROM repeal_entry")
+        stats.repeal_resolved = _scalar(
+            conn, "SELECT COUNT(*) FROM repeal_entry WHERE target_key IS NOT NULL"
+        )
         stats.relations = _scalar(conn, "SELECT COUNT(*) FROM relation")
         stats.clause_refs = _scalar(conn, "SELECT COUNT(*) FROM clause_ref")
         stats.clause_resolved = _scalar(conn, "SELECT COUNT(*) FROM clause_ref WHERE resolved = 1")
@@ -121,8 +139,9 @@ def _kb_size(root: Path) -> tuple[int, int]:
     files = 0
     total = 0
     for path in root.rglob("*.md"):
-        if "索引" in path.relative_to(root).parts:
-            continue  # 导航文件不算文档
+        parts = path.relative_to(root).parts
+        if "索引" in parts or "附件" in parts:
+            continue  # 导航文件与附件提取件另算
         files += 1
         try:
             total += path.stat().st_size
@@ -150,6 +169,29 @@ def render(stats: Stats, out: TextIO) -> None:
         f" · 平均质量分 {stats.average_quality:.3f} · 复核 {stats.reviews} 篇",
         file=out,
     )
+    if stats.attachments:
+        ratio = (
+            stats.attachments_extracted / stats.attachments * 100
+            if stats.attachments
+            else 0
+        )
+        print(
+            f"附件 {stats.attachments} 个 · 已提取 {stats.attachments_extracted} 个"
+            f"（{ratio:.1f}%）· 已渲染 {stats.attachments_md} 篇"
+            f" · 原件 {stats.attachments_bytes / 1024 / 1024:.1f} MB",
+            file=out,
+        )
+    if stats.repeal_entries:
+        ratio = (
+            stats.repeal_resolved / stats.repeal_entries * 100
+            if stats.repeal_entries
+            else 0
+        )
+        print(
+            f"废止清单 {stats.repeal_entries} 条 · 回连到库内文件 {stats.repeal_resolved} 条"
+            f"（{ratio:.1f}%）",
+            file=out,
+        )
     print(
         f"知识库 {stats.kb_files} 个 md · {stats.kb_bytes / 1024 / 1024:.1f} MB",
         file=out,

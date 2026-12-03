@@ -47,6 +47,10 @@ python3.11 -m venv .venv
 ./bin/tmfkb doctor --network  # 额外探测各数据源是否可达
 ```
 
+> 附件里的老式 `.doc` 需要外部转换器：macOS 自带 `textutil`，Windows/Linux 建议装
+> LibreOffice（`soffice` 在 PATH 里即可）。没有转换器时附件照样会下载，只是标成
+> 「未提取」，不会用乱码冒充正文。
+
 clone 下来就能直接读 `knowledge-base/`（它是交付物，进 git）。
 `stats` / `verify` / `update` 需要 `data/`（原始页面、记录、SQLite 账本，不进 git）：
 要么按下面「首次全量抓取」跑一遍，要么把旧机器的 `data/` 目录整个拷过来。
@@ -75,6 +79,8 @@ bin\tmfkb.cmd update
   建议把仓库放在 WSL 自己的家目录。
 - Windows 的换行/编码已处理：记录里的路径统一存 POSIX 分隔符，
   控制台用 UTF-8（`bin\tmfkb.cmd` 会 `chcp 65001`）。
+- 附件要读 `.doc` 的话装一个 [LibreOffice](https://www.libreoffice.org/)；
+  装完重开终端，`bin\tmfkb.cmd doctor` 会显示「转换器 LibreOffice」。
 
 `bin/tmfkb` 是免安装启动器：它会自动找项目根、挂好 `PYTHONPATH`，从任何目录执行都可以。
 想用系统 Python 时也可以 `TMFKB_PYTHON=/usr/bin/python3 ./bin/tmfkb doctor`。
@@ -86,6 +92,8 @@ bin\tmfkb.cmd update
 | `./bin/tmfkb doctor` | 环境、配置、目录、数据源自检 |
 | `./bin/tmfkb crawl --source fgk --pages 5` | 抓总局列表（含详情页） |
 | `./bin/tmfkb crawl --source fgk --details` | 只补详情页，断点续抓 |
+| `./bin/tmfkb attachments --set p0` | 下载并解析附件（废止/失效/目录/清单类） |
+| `./bin/tmfkb attachments --set all` | 全库附件（2,780 个，约 1.5 小时） |
 | `./bin/tmfkb analyze` | 条文切分、引用解析、效力状态推导（离线，可反复重跑） |
 | `./bin/tmfkb render` | 生成 `knowledge-base/` 下的 Markdown |
 | `./bin/tmfkb catalog` | 重建 `knowledge-base/索引/` |
@@ -94,11 +102,11 @@ bin\tmfkb.cmd update
 | `./bin/tmfkb update --dry-run` | 预演，只报告会变什么，不写文件 |
 | `./bin/tmfkb update --full` | 全量刷新详情页（季度跑一次，约 3 小时） |
 | `./bin/tmfkb verify` | 核对记录 / Markdown / 账本 / 索引四方一致 |
+| `./bin/tmfkb stats` | 语料体检：规模、状态分布、条文与引用解析率 |
 
 > 不想记命令：仓库根目录有 `doctor.command`（双击做环境自检）和
 > `update.command`（双击做每周更新），macOS 会用「终端」执行。
 > 注意 `bin/tmfkb` 是命令行脚本，**双击它只会弹出"选择应用"**，不是这样用的。
-| `./bin/tmfkb stats` | 语料体检：规模、状态分布、条文与引用解析率 |
 
 ## 四、首次全量抓取
 
@@ -117,6 +125,10 @@ bin\tmfkb.cmd update
 
 # 2. 补总局详情页（4,928 篇，约 2.3 小时；中断了重跑同一条命令即可续抓）
 ./bin/tmfkb crawl --source fgk --details
+
+# 2.5 附件（可选，但强烈建议）：下载 + 提取 + 解析废止清单
+#     只跑 P0 约 30~60 分钟；原件缓存在 data/attachments/
+./bin/tmfkb attachments --set p0
 
 # 3. 分析 + 渲染 + 索引
 ./bin/tmfkb analyze
@@ -138,7 +150,7 @@ git push
 ```
 
 `update` 会：扫列表 → 只给新文件抓详情 → 刷新近 180 天发布文件的详情
-→ 重算条文/关系/状态 → 只重写有变化的 Markdown → 重建索引
+→ 下载并解析新增附件 → 重算条文/关系/状态 → 只重写有变化的 Markdown → 重建索引
 → 在 `knowledge-base/索引/更新记录.md` 追加一段变更日记。
 
 详细操作与故障处理见 [`docs/update.md`](docs/update.md)。
@@ -184,13 +196,14 @@ tmf-kb/
 ├─ src/tmfkb/
 │  ├─ adapters/              # 每个站点一个抓取器
 │  ├─ extract/               # HTML→块、条文切分、引用抽取、层级/税种
+│  ├─ attachments/           # 附件下载、PDF/Word/Excel 提取、废止清单解析
 │  ├─ render/                # Markdown 渲染
 │  ├─ analyze.py             # 规则抽取 + 关系 + 条文 + 状态
 │  ├─ crawl.py / update.py   # 抓取编排 / 每周增量
 │  ├─ catalog.py / index.py  # 索引文件 / SQLite 账本
 │  ├─ verify.py / stats.py / doctor.py
 │  └─ status.py / relations.py / net.py / store.py / state.py
-├─ tests/                    # 335 个测试
+├─ tests/                    # 367 个测试
 ├─ knowledge-base/           # ★ 交付物（进 git）
 ├─ data/                     # 运行期数据（不进 git：原始页面、记录、SQLite）
 └─ docs/                     # sources / fields / update / architecture
@@ -200,7 +213,7 @@ tmf-kb/
 
 ## 九、数据规模与质量
 
-每次跑完 `./bin/tmfkb stats` 都能看到实时数字。2026-12-02 全量基线：
+每次跑完 `./bin/tmfkb stats` 都能看到实时数字。2026-12-03 全量基线：
 
 | 指标 | 数值 |
 | --- | --- |
@@ -208,19 +221,25 @@ tmf-kb/
 | 条文 | **22,665** 条（628 篇有编/章/条结构），条文锚点 22,374 个 |
 | 条文级引用 | **1,434** 条，解析到具体文件与条号 **1,142** 条（79.6%） |
 | 双向链接 | cites 1,142 · cited_by 1,142（严格对称，`verify` 逐条核对） |
-| 效力状态 | 现行有效 4,322 · 已废止 1,322 · 已修改 354 · 部分失效 1 · 尚未生效 2 |
+| 效力状态 | 现行有效 4,242 · 已废止 1,373 · 已修改 354 · 部分失效 30 · 尚未生效 2 |
 | 状态依据 | 官方标注 2,555（含标题 324）· 第三方标注 453 · 推定 2,993 |
-| 文号覆盖 | 5,702 / 6,001 = **95.0%**（无文号的多为法律、行政法规、会计问答） |
-| 生效日期 | 1,443 篇；失效日期 551 篇 |
+| 文号覆盖 | 5,693 / 6,001 = **94.9%**（无文号的多为法律、行政法规、会计问答） |
+| 生效日期 | 1,901 篇；失效日期 1,122 篇 |
 | 抽取质量 | 平均 0.928 分，进复核队列 273 篇（4.5%） |
-| 附件 | 2,780 个（只登记链接） |
-| 体积 | Markdown 53.8 MB · SQLite 账本 15.9 MB |
-| 自动化测试 | **335** 个；`verify` 要求四方一致、双向链接无断链 |
+| 附件 | 2,780 个；P0 已下载 743 个、提取 736 个；解析出废止清单 **2,708** 条，回连库内文件 **945** 条 |
+| 体积 | Markdown 83.2 MB（含附件提取件 22.6 MB）· SQLite 账本 17.2 MB |
+| 自动化测试 | **367** 个；`verify` 要求四方一致、双向链接无断链 |
+
+> P0 = 废止/失效/目录/清单类文档。附件解析带来的直接结果：**51 篇**从「现行有效」
+> 改判「已废止」、**29 篇**改判「部分失效」，且每条都带「哪份公告、哪个附件、第几行」
+> 的证据链。全部附件见 `knowledge-base/索引/废止清单.csv`。
 
 ## 十、已知缺口
 
 - 总局政策法规库分页上限 493 页，约 **47 篇**最旧的文件翻不到（站点点限制，非抓取问题）。
-- 附件只登记名称与链接，不下载、不转文本。批量废止目录公告里的附件清单也尚未解析。
+- 附件已支持下载、提取与废止清单解析（P0：废止/失效/目录/清单类）。其余约 2,100 个
+  附件仍只登记链接，需要时跑 `./bin/tmfkb attachments --set all` 补齐。扫描件 PDF 没有
+  OCR，`.rar`/`.zip` 不展开，都会在 Markdown 里明确标注「未提取」。
 - 外汇局页面无效力状态，`status` 全部是推定；每季度 `update --full` 重新比对官方页面。
 - **会计文库是第三方整理站**（MaoDocs），不是政府官网：状态只能标「第三方标注」，
   层级统一为「会计资料」，不能当官方结论，也不能算部门规章。

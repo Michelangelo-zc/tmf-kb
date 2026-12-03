@@ -106,3 +106,37 @@ def test_amend_relation_appears_in_changes_but_not_expire():
     assert out["amended_by"] == ["fgk/y"]
     assert out["changes"][0]["event"] == "修改"
     assert out["expire_date"] is None
+
+
+def test_partial_repeal_relation_marks_partial():
+    incoming = [
+        IncomingRef(
+            from_key="fgk/x",
+            from_title="关于公布废止目录的公告",
+            kind="repeals_partial",
+            date="2026-01-01",
+            evidence="《关于公布废止目录的公告》附件第 3 行：第三条",
+        )
+    ]
+    out = derive(official=None, effective_date="2010-01-01", incoming=incoming, today=TODAY)
+    assert out["status"] == STATUS_PARTIAL
+    assert out["status_basis"] == BASIS_REPEALED
+    assert out["partial_repealed_by"] == ["fgk/x"]
+    assert out["changes"][0]["event"] == "部分废止"
+    # 部分废止不是全文失效，不能写失效日期
+    assert out["expire_date"] is None
+
+
+def test_official_status_beats_catalog_partial():
+    incoming = [
+        IncomingRef(
+            from_key="fgk/x",
+            from_title="关于公布废止目录的公告",
+            kind="repeals_partial",
+            date="2026-01-01",
+            evidence="第三条",
+        )
+    ]
+    out = derive(official="全文有效", effective_date="2010-01-01", incoming=incoming, today=TODAY)
+    assert out["status"] == STATUS_VALID
+    assert out["status_basis"] == BASIS_OFFICIAL

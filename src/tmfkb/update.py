@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from .analyze import analyze_all
+from .attachments import fetch_attachments
 from .catalog import build_catalog
 from .config import AppConfig
 from .crawl import crawl_details, crawl_source
@@ -57,6 +58,8 @@ class UpdateStats:
     failed: int = 0
     crawled: int = 0
     details: int = 0
+    attachments: int = 0
+    attachment_failed: int = 0
     rendered: int = 0
     elapsed_s: float = 0.0
 
@@ -128,6 +131,12 @@ def run_update(
         stats.elapsed_s = time.monotonic() - started
         return stats
 
+    print("\n── 附件下载与解析 ─────────────────────────────", file=stream)
+    attached = fetch_attachments(config, sources=keys, mode="p0")
+    stats.attachments = attached.extracted
+    # 附件下载失败不算整轮失败：老链接失效很常见，记录与正文仍然可用
+    stats.attachment_failed = attached.failed
+
     print("\n── 规则抽取 / 条文 / 状态 ─────────────────────", file=stream)
     analyzed = analyze_all(config, sources=keys)
     stats.failed += analyzed.failed
@@ -149,6 +158,7 @@ def run_update(
     print(
         f"完成：新增 {len(stats.new)} · 内容变化 {len(stats.changed)} · "
         f"状态变化 {len(stats.status_changed)} · 下架 {len(stats.gone)} · "
+        f"附件 {stats.attachments}（失败 {stats.attachment_failed}）· "
         f"失败 {stats.failed} · 用时 {stats.elapsed_s / 60:.1f} 分钟",
         file=stream,
     )

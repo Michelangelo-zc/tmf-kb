@@ -46,7 +46,7 @@ def test_init_schema_creates_tables(tmp_path):
     } <= names
     # v1 的 FTS5 检索表已随分词/检索功能一起删除
     assert "document_fts" not in names
-    assert SCHEMA_VERSION == 4
+    assert SCHEMA_VERSION == 5
     assert schema_version(conn) == SCHEMA_VERSION
     conn.close()
 

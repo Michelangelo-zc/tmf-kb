@@ -11,6 +11,7 @@ import sys
 
 from . import __version__
 from .analyze import analyze_all
+from .attachments import fetch_attachments
 from .catalog import build_catalog
 from .crawl import crawl_details, crawl_source
 from .doctor import run_doctor
@@ -32,6 +33,7 @@ _EPILOG = """\
   tmfkb doctor --network             额外探测两个数据源是否可达
   tmfkb crawl --source safe --limit 5 抓外汇局首页 5 条
   tmfkb crawl --source fgk --details 只补总局详情页（正文 + 官方效力状态）
+  tmfkb attachments --set p0         下载附件正文（废止/失效/目录/清单类）
   tmfkb analyze                      条文切分、引用解析、状态推导（离线）
   tmfkb render                       重新生成 knowledge-base/ 下的 Markdown
   tmfkb index --rebuild              重建 SQLite 账本
@@ -101,6 +103,27 @@ def build_parser() -> argparse.ArgumentParser:
         help="只补详情页：扫描已有记录，缺 detail_path 的补抓一遍（可断点续抓）",
     )
     crawl.set_defaults(handler=_cmd_crawl)
+
+    attachments = subparsers.add_parser(
+        "attachments",
+        parents=[common],
+        help="下载并解析正文附件（PDF/Word/Excel → 可检索的文本）",
+        description=(
+            "把正文里的附件链接下载到 data/attachments/，提取文本与表格，"
+            "并解析其中的废止清单。原件与解析结果都缓存，重跑不会重复下载。"
+        ),
+    )
+    attachments.add_argument("--source", metavar="KEY", default=None, help="只处理某个数据源")
+    attachments.add_argument(
+        "--set",
+        dest="scope",
+        choices=("p0", "all"),
+        default="p0",
+        help="p0 = 废止/失效/目录/清单类文档（默认）；all = 所有带附件的文档",
+    )
+    attachments.add_argument("--limit", type=int, default=None, metavar="N", help="最多处理多少篇文档")
+    attachments.add_argument("--refresh", action="store_true", help="忽略缓存，重新下载并解析")
+    attachments.set_defaults(handler=_cmd_attachments)
 
     analyze = subparsers.add_parser(
         "analyze",
@@ -206,6 +229,24 @@ def _cmd_crawl(args: argparse.Namespace) -> int:
         refresh=args.refresh,
         offline=args.offline,
         incremental=args.incremental,
+    )
+    return 1 if stats.failed else 0
+
+
+def _cmd_attachments(args: argparse.Namespace) -> int:
+    from .config import load_app_config
+
+    if args.limit is not None and args.limit < 1:
+        print("错误：--limit 至少为 1", file=sys.stderr)
+        return 2
+
+    config = load_app_config(config_dir=args.config_dir)
+    stats = fetch_attachments(
+        config,
+        sources=[args.source] if args.source else None,
+        mode=args.scope,
+        limit=args.limit,
+        refresh=args.refresh,
     )
     return 1 if stats.failed else 0
 

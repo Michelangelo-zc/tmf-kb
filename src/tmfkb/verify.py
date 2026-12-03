@@ -227,6 +227,8 @@ def run_verify(
 
         diag.orphans = _check_orphans(config, every, md_files, diag)
         _check_links(records, metas, anchors, diag)
+        _check_attachment_files(config, records, diag)
+        _check_repeal_targets(every, diag)
         _verify_db(config, key, records, diag)
         diags.append(diag)
 
@@ -267,7 +269,7 @@ def _check_orphans(
     candidates = {
         rel: path
         for rel, path in md_files.items()
-        if not rel.startswith("索引/") and path.name != "README.md"
+        if not rel.startswith(("索引/", "附件/")) and path.name != "README.md"
     }
     orphans = sorted(set(candidates) - known)
     for rel_path in orphans[:MAX_ORPHANS]:
@@ -275,6 +277,44 @@ def _check_orphans(
     if len(orphans) > MAX_ORPHANS:
         diag.note(f"孤儿 Markdown 还有 {len(orphans) - MAX_ORPHANS} 个未列出")
     return len(orphans)
+
+
+def _check_repeal_targets(records: dict[str, dict], diag: Diag) -> None:
+    """废止清单回连到的目标必须在记录里，不能指向已下架/拼错的 id。"""
+    known = set(records)
+    for doc_key, record in records.items():
+        for entry in record.get("repeal_entries") or []:
+            target = entry.get("target_key")
+            if target and target not in known:
+                diag.note(
+                    f"{doc_key}：废止清单指向不存在的 {target}"
+                    f"（{_short(entry.get('title'))}）"
+                )
+
+
+def _check_attachment_files(
+    config: AppConfig, records: dict[str, dict], diag: Diag
+) -> None:
+    """附件 Markdown 必须存在，且 front matter 的 parent_id 指回父文档。"""
+    for doc_key, record in records.items():
+        for item in record.get("attachments") or []:
+            rel_path = item.get("md_path")
+            if not rel_path:
+                continue
+            path = config.paths.kb_dir / rel_path
+            if not path.is_file():
+                diag.note(f"{doc_key}：附件 Markdown 不存在 {rel_path}")
+                continue
+            try:
+                meta = read_front_matter(path)
+            except (OSError, ValueError) as exc:
+                diag.note(f"{doc_key}：附件 front matter 读不出来（{rel_path}：{exc}）")
+                continue
+            if _text(meta.get("parent_id")) != doc_key:
+                diag.note(
+                    f"{doc_key}：附件 {rel_path} 的 parent_id 是 "
+                    f"{_short(meta.get('parent_id'))}"
+                )
 
 
 def _check_links(

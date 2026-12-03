@@ -16,6 +16,7 @@ Python 版本不对、依赖没装、配置写错、目录没权限、记录文�
 from __future__ import annotations
 
 import platform
+import shutil
 import sqlite3
 import sys
 import time
@@ -224,6 +225,54 @@ def check_kb(config: AppConfig) -> Check:
     )
 
 
+def check_attachments(config: AppConfig) -> Check:
+    """附件提取依赖与 .doc 转换器。
+
+    附件是可选能力：缺了不会让抓取失败，但要让人知道「现在读不了附件」。
+    """
+    modules = (
+        ("pdfplumber", "PDF 表格"),
+        ("pypdf", "PDF 文本兜底"),
+        ("xlrd", "老 Excel"),
+        ("openpyxl", "xlsx"),
+        ("docx", "docx"),
+    )
+    missing = []
+    for module, _label in modules:
+        try:
+            __import__(module)
+        except ImportError:
+            missing.append(module)
+
+    converter = "none"
+    if config.attachments.doc_converter != "none":
+        if shutil.which("soffice") or shutil.which("libreoffice"):
+            converter = "LibreOffice"
+        elif shutil.which("textutil"):
+            converter = "textutil"
+
+    notes = [f"转换器 {converter}"]
+    cache = config.paths.attachments_dir
+    if cache.is_dir():
+        files = sum(1 for _ in cache.rglob("*.json"))
+        notes.append(f"已缓存 {files} 个附件")
+    if missing:
+        return Check(
+            "attachments",
+            WARN,
+            f"依赖缺失：{', '.join(missing)}",
+            hint="pip install -r requirements.txt；缺失时对应格式的附件会标成「未提取」",
+        )
+    if converter == "none":
+        return Check(
+            "attachments",
+            WARN,
+            "没有 .doc 转换器（LibreOffice / textutil 都没找到）",
+            hint="装 LibreOffice，或把 config/app.yaml 的 doc_converter 设为 none",
+        )
+    return Check("attachments", OK, " · ".join(notes))
+
+
 def check_network(config: AppConfig) -> list[Check]:
     """逐个探测启用的数据源。同域名的请求之间遵守 min_interval_seconds。"""
     http = config.http
@@ -393,6 +442,7 @@ def run_doctor(
     checks.append(check_paths(config))
     checks.append(check_records(config))
     checks.append(check_kb(config))
+    checks.append(check_attachments(config))
 
     if network:
         checks.extend(check_network(config))

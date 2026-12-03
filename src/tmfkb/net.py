@@ -102,6 +102,24 @@ class Fetched:
         return len(self.raw)
 
 
+@dataclass(frozen=True)
+class FetchedBytes:
+    """二进制下载结果（附件用）。不解码成文本——PDF/Word 解码只会得到乱码。"""
+
+    url: str
+    final_url: str
+    status: int
+    content_type: str
+    raw: bytes
+    elapsed_ms: int
+    attempts: int
+    sha256: str
+
+    @property
+    def size(self) -> int:
+        return len(self.raw)
+
+
 def build_session(http: HttpConfig) -> requests.Session:
     """造一个带统一头部的 Session。"""
     session = requests.Session()
@@ -216,6 +234,93 @@ class Fetcher:
     ) -> Fetched:
         """POST 表单。上海税局的 WAS 接口就是这么取列表的。"""
         return self._with_retry("POST", url, referer=referer, data=data)
+
+    def get_binary(
+        self,
+        url: str,
+        *,
+        referer: str | None = None,
+        max_bytes: int = 50 * 1024 * 1024,
+    ) -> FetchedBytes:
+        """下载二进制（附件）。体积上限单独给，页面那套 8 MiB 不够 PDF 用。"""
+        last_error: Exception | None = None
+        attempts = 0
+        for attempt in range(self.http.max_retries + 1):
+            attempts = attempt + 1
+            if attempt > 0:
+                self._sleep(self.http.backoff_base**attempt)
+            self.throttle.wait(url)
+            try:
+                return self._once_binary(
+                    url, referer=referer, max_bytes=max_bytes, attempts=attempts
+                )
+            except _Retryable as exc:
+                last_error = exc
+        raise FetchError(f"重试 {self.http.max_retries} 次仍失败：{url} — {last_error}")
+
+    def _once_binary(
+        self,
+        url: str,
+        *,
+        referer: str | None,
+        max_bytes: int,
+        attempts: int,
+    ) -> FetchedBytes:
+        started = time.monotonic()
+        headers = {"Referer": referer} if referer else {}
+        timeout = (self.http.timeout_connect, self.http.timeout_read)
+        try:
+            context = self.session.get(
+                url,
+                timeout=timeout,
+                stream=True,
+                allow_redirects=True,
+                headers=headers,
+            )
+            with context as response:
+                status = response.status_code
+                content_type = response.headers.get("Content-Type", "")
+                final_url = response.url
+                declared = response.headers.get("Content-Length")
+                if declared and declared.isdigit() and int(declared) > max_bytes:
+                    raise FetchError(
+                        f"附件体积 {int(declared)} 字节超过上限 {max_bytes}：{url}"
+                    )
+                chunks: list[bytes] = []
+                total = 0
+                for chunk in response.iter_content(_CHUNK):
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise FetchError(
+                            f"附件体积超过上限 {max_bytes} 字节：{url}"
+                        )
+                    chunks.append(chunk)
+                raw = b"".join(chunks)
+        except requests.Timeout as exc:
+            raise _Retryable(f"超时：{exc}") from exc
+        except requests.RequestException as exc:
+            raise _Retryable(f"{type(exc).__name__}: {exc}") from exc
+
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        if status == 429:
+            raise _Retryable("HTTP 429，被限速了")
+        if status >= 500:
+            raise _Retryable(f"HTTP {status}")
+        if status >= 400:
+            raise FetchError(f"HTTP {status}：{url}", status=status)
+
+        return FetchedBytes(
+            url=url,
+            final_url=final_url,
+            status=status,
+            content_type=content_type,
+            raw=raw,
+            elapsed_ms=elapsed_ms,
+            attempts=attempts,
+            sha256=hashlib.sha256(raw).hexdigest(),
+        )
 
     def _with_retry(
         self,

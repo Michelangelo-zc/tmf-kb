@@ -159,6 +159,8 @@ def _index_one(
         conn.execute("DELETE FROM relation WHERE to_key = ?", (doc_key,))
         conn.execute("DELETE FROM clause_ref WHERE from_key = ?", (doc_key,))
         conn.execute("DELETE FROM clause_ref WHERE to_key = ?", (doc_key,))
+        conn.execute("DELETE FROM repeal_entry WHERE from_key = ?", (doc_key,))
+        conn.execute("DELETE FROM repeal_entry WHERE target_key = ?", (doc_key,))
         stats.removed += 1
 
     conn.commit()
@@ -282,9 +284,52 @@ def _write_document(conn: sqlite3.Connection, record: dict[str, Any]) -> None:
 
     conn.execute("DELETE FROM attachment WHERE doc_key = ?", (doc_key,))
     for item in record.get("attachments") or []:
+        detail = item.get("extract") or {}
         conn.execute(
-            "INSERT INTO attachment(doc_key, name, url, ext) VALUES (?,?,?,?)",
-            (doc_key, item.get("name"), item.get("url"), item.get("ext")),
+            "INSERT INTO attachment("
+            "doc_key, name, url, ext, local_path, md_path, sha256, bytes, "
+            "extracted, method, chars, pages, tables, rows, fetched_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                doc_key,
+                item.get("name"),
+                item.get("url"),
+                item.get("ext"),
+                item.get("local_path"),
+                item.get("md_path"),
+                item.get("sha256"),
+                item.get("bytes"),
+                1 if detail.get("extracted") else 0,
+                detail.get("method"),
+                detail.get("chars") or 0,
+                detail.get("pages") or 0,
+                detail.get("tables") or 0,
+                detail.get("rows") or 0,
+                item.get("fetched_at"),
+            ),
+        )
+
+    conn.execute("DELETE FROM repeal_entry WHERE from_key = ?", (doc_key,))
+    for entry in record.get("repeal_entries") or []:
+        conn.execute(
+            "INSERT INTO repeal_entry("
+            "from_key, attachment_index, attachment_name, row_no, title, doc_no, "
+            "scope, kind, articles, target_key, match_method, confidence) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                doc_key,
+                entry.get("attachment_index"),
+                entry.get("attachment_name"),
+                entry.get("row"),
+                entry.get("title"),
+                entry.get("doc_no"),
+                entry.get("scope"),
+                entry.get("kind"),
+                _json(entry.get("articles")),
+                entry.get("target_key"),
+                entry.get("match"),
+                entry.get("confidence"),
+            ),
         )
 
     conn.execute("DELETE FROM relation WHERE from_key = ?", (doc_key,))

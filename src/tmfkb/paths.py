@@ -76,6 +76,8 @@ class Paths:
     reviews_dir: Path
     state_dir: Path
     log_dir: Path
+    #: 附件原件（二进制，不进 git）。解析后的 md 在 kb_dir/附件/ 下。
+    attachments_dir: Path
     db_path: Path
 
     @classmethod
@@ -102,6 +104,7 @@ class Paths:
             reviews_dir=data_dir / "reviews",
             state_dir=data_dir / "state",
             log_dir=data_dir / "logs",
+            attachments_dir=data_dir / "attachments",
             db_path=db_path,
         )
 
@@ -116,6 +119,7 @@ class Paths:
             "reviews": self.reviews_dir,
             "state": self.state_dir,
             "logs": self.log_dir,
+            "attachments": self.attachments_dir,
             "db_parent": self.db_path.parent,
         }
 

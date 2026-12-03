@@ -8,8 +8,9 @@
 
 1. 页面自带状态（总局详情页有「全文有效 / 全文废止 / 部分失效」）
    → status_basis = 官方标注
-2. 库里有另一篇文件废止它（repeals 边）
+2. 库里有另一篇文件废止它（repeals 边，来自正文或公告附件的废止目录）
    → 已废止，失效日期取废止文件的生效日，status_basis = 依据废止文件推定
+   只废止部分条款（repeals_partial）→ 部分失效，不写失效日期
 3. 生效日期在今天之后
    → 尚未生效
 4. 其余
@@ -45,6 +46,7 @@ BASIS_REPEALED = "依据废止文件推定"
 BASIS_ASSUMED = "未发现废止文件推定"
 
 EVENT_REPEAL = "废止"
+EVENT_PARTIAL = "部分废止"
 EVENT_AMEND = "修改"
 
 _DATE = re.compile(r"(\d{4})\s*[-年/]\s*(\d{1,2})\s*[-月/]\s*(\d{1,2})")
@@ -114,6 +116,7 @@ def derive(
     """算出状态相关的全部字段。返回可直接写进记录的 dict。"""
     refs = list(incoming)
     repeals = [ref for ref in refs if ref.kind == "repeals"]
+    partials = [ref for ref in refs if ref.kind == "repeals_partial"]
     amends = [ref for ref in refs if ref.kind == "amends"]
 
     changes: list[dict[str, Any]] = []
@@ -122,6 +125,16 @@ def derive(
             {
                 "date": ref.date,
                 "event": EVENT_REPEAL,
+                "by": ref.from_key,
+                "by_title": ref.from_title,
+                "evidence": ref.evidence,
+            }
+        )
+    for ref in partials:
+        changes.append(
+            {
+                "date": ref.date,
+                "event": EVENT_PARTIAL,
                 "by": ref.from_key,
                 "by_title": ref.from_title,
                 "evidence": ref.evidence,
@@ -154,6 +167,9 @@ def derive(
         status, basis = marked, BASIS_TITLE
     elif repeals:
         status, basis = STATUS_REPEALED, BASIS_REPEALED
+    elif partials:
+        # 只有部分条款被废止：整篇不能写「已废止」，否则会把还在用的条款一起否掉
+        status, basis = STATUS_PARTIAL, BASIS_REPEALED
     elif effective_date and effective_date > today:
         status, basis = STATUS_NOT_YET, BASIS_OFFICIAL
     else:
@@ -165,6 +181,7 @@ def derive(
         "status_as_of": today,
         "expire_date": expire_date,
         "repealed_by": repealed_by,
+        "partial_repealed_by": [ref.from_key for ref in partials],
         "amended_by": [ref.from_key for ref in amends],
         "changes": changes,
     }

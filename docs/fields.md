@@ -100,7 +100,7 @@ changes:
 | `summary` | str? | 抽取式摘要：正文前几句（去掉了主送机关） |
 | `article_count` | int | 切出的条文数；0 表示这篇没有「第 N 条」结构 |
 | `body_chars` | int | 正文字数 |
-| `attachments` | list[dict] | `{name, url, ext}`；只登记链接，不下载文件 |
+| `attachments` | list[dict] | 附件：`{name, url, ext, md_path, extracted, method, catalog_entries}` |
 | `warnings` | list[str] | 抽取提示，如「未找到文号」「正文过短」 |
 | `quality` | float | 质量分 0~1（元数据 45% + 正文 35% + 标题一致性 20%） |
 | `review` | bool | 质量分低于 0.7 时为 true，进人工复核队列 |
@@ -135,6 +135,34 @@ cited_by:
 
 正文里对应的是 `<a id="art-N"></a>` 锚点；链接形如
 `[《X》第二十二条](../法律/xxx.md#art-22)`。
+
+## 5.1 附件与废止清单
+
+`attachments[].md_path` 指向 `knowledge-base/附件/` 下提取后的 Markdown；
+`extracted=false` 表示没提取到可读内容（扫描件、压缩包、缺转换器），
+正文里会明确写「需人工查阅」。
+
+`repeal_entries` 只出现在**发布废止目录的公告**上，每条是一条清单记录：
+
+```yaml
+- attachment_index: 1
+  attachment_name: 全文失效废止的税收规范性文件目录.xls
+  row: 4
+  title: 国家税务总局关于调整税收征管范围的通知
+  doc_no: 国税发〔1996〕37号
+  scope: 全文废止
+  kind: full                 # full / partial
+  articles: []               # 部分废止时是被废止的条号
+  target_key: fgk/c5195088   # 回连到的库内文件；null = 未回连
+  target_title: ...
+  match: doc_no              # doc_no / title / none
+  confidence: 0.98
+```
+
+被废止的文件会在自己的 `changes` 里多一条 `event: 废止 / 部分废止`，
+`evidence` 写明「《公告》附件《目录》第 N 行」，可一直追溯到附件原文。
+`status_basis` 仍是「依据废止文件推定」——附件清单不改变推定性质，
+只是把证据链补完整。
 
 ## 6. 结构版本与扩展
 

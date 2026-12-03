@@ -480,3 +480,60 @@ def test_refresh_lists_ignores_list_cache(monkeypatch, crawled_project):
     monkeypatch.setattr("tmfkb.crawl.Fetcher", lambda http: CountingFetcher())
     crawl_source(config, "safe", pages=1, limit=1, refresh_lists=True, out=io.StringIO())
     assert LIST_URL in calls
+
+
+def test_merge_attachments_keeps_local_cache():
+    """重抓只产出 {name,url,ext}，本地路径与提取结果要接回来。"""
+    from tmfkb.crawl import _merge_attachments
+
+    record = {
+        "content_sha256": "same",
+        "attachments": [{"name": "目录.xls", "url": "https://x/1.xls", "ext": "xls"}],
+    }
+    previous = {
+        "content_sha256": "same",
+        "attachments": [
+            {
+                "name": "目录.xls",
+                "url": "https://x/1.xls",
+                "ext": "xls",
+                "local_path": "data/attachments/fgk/c1/01-目录.xls",
+                "extract": {"extracted": True, "method": "xls"},
+            }
+        ],
+    }
+    _merge_attachments(record, previous)
+    assert record["attachments"][0]["local_path"].endswith("01-目录.xls")
+    assert record["attachments"][0]["extract"]["extracted"] is True
+
+
+def test_merge_attachments_skips_when_page_changed():
+    from tmfkb.crawl import _merge_attachments
+
+    record = {
+        "content_sha256": "new",
+        "attachments": [{"name": "目录.xls", "url": "https://x/1.xls", "ext": "xls"}],
+    }
+    previous = {
+        "content_sha256": "old",
+        "attachments": [{"url": "https://x/1.xls", "local_path": "stale"}],
+    }
+    _merge_attachments(record, previous)
+    assert "local_path" not in record["attachments"][0]
+
+
+def test_select_documents_p0():
+    from tmfkb.attachments import select_documents
+
+    records = {
+        "fgk/a": {"doc_key": "fgk/a", "title": "关于公布废止目录的公告", "attachments": [{"name": "附件"}]},
+        "fgk/b": {"doc_key": "fgk/b", "title": "关于某事项的通知", "attachments": [{"name": "废止清单.xls"}]},
+        "fgk/c": {"doc_key": "fgk/c", "title": "关于某事项的通知", "attachments": [{"name": "申报表.pdf"}]},
+        "fgk/d": {"doc_key": "fgk/d", "title": "关于某事项的公告", "attachments": []},
+    }
+    assert {r["doc_key"] for r in select_documents(records, mode="p0")} == {"fgk/a", "fgk/b"}
+    assert {r["doc_key"] for r in select_documents(records, mode="all")} == {
+        "fgk/a",
+        "fgk/b",
+        "fgk/c",
+    }

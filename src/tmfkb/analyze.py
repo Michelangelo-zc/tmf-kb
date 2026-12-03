@@ -29,6 +29,8 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from .adapters import build_adapter
+from .attachments.catalog import build_lookup, match_entries, parse_catalog
+from .attachments.fetch import AttachmentStore, load_extracted
 from .config import AppConfig
 from .errors import TmfkbError
 from .extract.articles import KIND_ARTICLE, ArticleDoc, segment
@@ -101,6 +103,8 @@ class AnalyzeStats:
     analyzed: int = 0
     failed: int = 0
     relations: int = 0
+    repeal_entries: int = 0
+    repeal_resolved: int = 0
     clause_refs: int = 0
     clause_refs_resolved: int = 0
     articles: int = 0
@@ -142,6 +146,9 @@ def analyze_all(
     index = build_index(all_records.values(), aliases=config.aliases.map)
     known_names = prepare_name_set(_known_names(index, config), config.aliases.ignore)
     same_doc_edges = build_same_doc_edges(all_records.values())
+    # 附件里的废止清单：先按文号/标题建两张查询表，后面逐条回连
+    attachments = AttachmentStore(config.paths.attachments_dir)
+    by_doc_no, by_title, doc_no_of = build_lookup(all_records.values())
     pending_refs: dict[str, list[dict[str, Any]]] = {}
 
     for key in keys:
@@ -180,6 +187,15 @@ def analyze_all(
                     doc_type=fields.doc_type,
                 )
                 quality = evaluate_quality(record, fields, len(text))
+                repeal_entries, repeal_catalogs = _repeal_entries(
+                    attachments,
+                    record,
+                    root=config.paths.root,
+                    by_doc_no=by_doc_no,
+                    by_title=by_title,
+                    doc_no_of=doc_no_of,
+                    titles=index.titles,
+                )
             except Exception as exc:  # noqa: BLE001 —— 单篇失败不中断整批
                 stats.failed += 1
                 stats.failures.append((doc_key, f"{type(exc).__name__}: {exc}"))
@@ -205,6 +221,8 @@ def analyze_all(
                     "relations": relations,
                     "unresolved_refs": unresolved,
                     "article_count": artdoc.article_count if artdoc.has_structure else 0,
+                    "repeal_entries": repeal_entries,
+                    "repeal_catalogs": repeal_catalogs,
                     "quality": quality.to_dict(),
                     "review": quality.score < QUALITY_THRESHOLD,
                     "analyzed_at": utc_now_iso(),
@@ -214,6 +232,8 @@ def analyze_all(
 
             stats.analyzed += 1
             stats.relations += len(relations)
+            stats.repeal_entries += len(repeal_entries)
+            stats.repeal_resolved += sum(1 for entry in repeal_entries if entry.get("target_key"))
             stats.articles += artdoc.article_count
             if artdoc.has_structure:
                 stats.docs_with_articles += 1
@@ -288,6 +308,7 @@ def analyze_all(
         f"完成：分析 {stats.analyzed} · 关系 {stats.relations} · "
         f"条文 {stats.articles}（{stats.docs_with_articles} 篇）· "
         f"条文引用 {stats.clause_refs}（已解析 {stats.clause_refs_resolved}）· "
+        f"废止清单 {stats.repeal_entries}（回连 {stats.repeal_resolved}）· "
         f"用时 {stats.elapsed_s:.1f}s",
         file=stream,
     )
@@ -370,11 +391,18 @@ def _collect_refs(
 
 
 def _build_incoming(all_records: dict[str, dict]) -> dict[str, list[IncomingRef]]:
-    """反向关系：谁废止/修改了我。状态推导与变更沿革都靠它。"""
+    """反向关系：谁废止/修改了我。状态推导与变更沿革都靠它。
+
+    两种来源都要算：
+      · 正文里写明的「废止《X》」（relations）
+      · 公告附件《废止目录》里的逐行清单（repeal_entries）
+    后者是批量废止的主渠道，只解析正文会漏掉成百上千份文件。
+    """
     out: dict[str, list[IncomingRef]] = {}
     for record in all_records.values():
         from_key = record.get("doc_key") or ""
         date = record.get("effective_date") or record.get("issue_date")
+        title = record.get("title") or ""
         for relation in record.get("relations") or []:
             if relation.get("type") not in ("repeals", "amends"):
                 continue
@@ -384,13 +412,98 @@ def _build_incoming(all_records: dict[str, dict]) -> dict[str, list[IncomingRef]
             out.setdefault(target, []).append(
                 IncomingRef(
                     from_key=from_key,
-                    from_title=record.get("title") or "",
+                    from_title=title,
                     kind=relation["type"],
                     date=date,
                     evidence=relation.get("evidence") or "",
                 )
             )
+        for entry in record.get("repeal_entries") or []:
+            target = entry.get("target_key")
+            if not target:
+                continue
+            kind = "repeals" if entry.get("kind") == "full" else "repeals_partial"
+            scope_text = entry.get("scope") or ("全文" if entry.get("kind") == "full" else "部分条款")
+            evidence = (
+                f"《{title}》附件《{entry.get('attachment_name') or ''}》"
+                f"第{entry.get('row')}行：{scope_text}"
+            )
+            out.setdefault(target, []).append(
+                IncomingRef(
+                    from_key=from_key,
+                    from_title=title,
+                    kind=kind,
+                    date=date,
+                    evidence=evidence[:200],
+                )
+            )
     return out
+
+
+def _repeal_entries(
+    store: AttachmentStore,
+    record: dict[str, Any],
+    *,
+    root: Path,
+    by_doc_no: dict[str, str],
+    by_title: dict[str, str],
+    doc_no_of: dict[str, str],
+    titles: dict[str, str],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """把附件里的废止清单解析成条目，并回连到库内文档（只读 sidecar，不联网）。"""
+    entries: list[dict[str, Any]] = []
+    catalogs: list[dict[str, Any]] = []
+    for index, item in enumerate(record.get("attachments") or [], start=1):
+        extracted = load_extracted(store, item, root=root)
+        if extracted is None:
+            continue
+        parsed = parse_catalog(
+            extracted,
+            name=item.get("name") or "",
+            parent_title=record.get("title") or "",
+        )
+        if parsed is None:
+            continue
+        matched = match_entries(
+            parsed.entries,
+            from_key=record.get("doc_key") or "",
+            by_doc_no=by_doc_no,
+            by_title=by_title,
+            doc_no_of=doc_no_of,
+        )
+        resolved = sum(1 for entry in matched if entry.target_key)
+        detail = item.setdefault("extract", {})
+        detail["catalog_entries"] = len(matched)
+        detail["catalog_resolved"] = resolved
+        catalogs.append(
+            {
+                "attachment_index": index,
+                "attachment_name": item.get("name"),
+                "method": parsed.method,
+                "total": len(matched),
+                "resolved": resolved,
+                "note": parsed.note,
+            }
+        )
+        for entry in matched:
+            entries.append(
+                {
+                    "attachment_index": index,
+                    "attachment_name": item.get("name"),
+                    "row": entry.entry.row,
+                    "title": entry.entry.title,
+                    "doc_no": entry.entry.doc_no,
+                    "scope": entry.entry.scope,
+                    "kind": entry.entry.kind,
+                    "articles": list(entry.entry.articles),
+                    "date": entry.entry.date,
+                    "target_key": entry.target_key,
+                    "target_title": titles.get(entry.target_key or "", ""),
+                    "match": entry.by,
+                    "confidence": entry.confidence,
+                }
+            )
+    return entries, catalogs
 
 
 # ── 质量分 ───────────────────────────────────────────────────

@@ -104,6 +104,17 @@ def render_all(
     stats = RenderStats(records=len(records))
     paths = _assign_paths(config, records)
 
+    # 附件先算好路径写回记录：父文档的「附件」一节要直接链到本地文件，
+    # 不能等附件渲染完再补，否则第一次跑出来的链接全是空的。
+    from ..attachments.render import attachment_rel_path
+
+    for record in records.values():
+        for index, item in enumerate(record.get("attachments") or [], start=1):
+            if item.get("local_path") or item.get("extract"):
+                item["md_path"] = attachment_rel_path(
+                    record, index=index, name=item.get("name") or ""
+                )
+
     # 反向索引：谁引用了我。渲染每篇时都要查
     cited_by: dict[str, list[dict[str, Any]]] = {}
     for doc_key, record in records.items():
@@ -154,6 +165,10 @@ def render_all(
         stats.cited_links += len(_outgoing(record)) + len(cited_by.get(doc_key, []))
         record["md_path"] = rel_path
         print(f"[{index:>4}] {rel_path}", file=stream)
+
+    from ..attachments.render import render_attachments
+
+    render_attachments(config, records, paths=paths, sources=sources, out=stream)
 
     _sync_md_paths(config, records)
     stats.removed = _remove_stale(config, set(paths.values()))
@@ -260,7 +275,8 @@ def render_markdown(
     lines.extend(_render_cites(cites, rel_path, paths, cited=False))
     lines.extend(_render_cites(cited_by, rel_path, paths, cited=True))
     lines.extend(_render_changes(record))
-    lines.extend(_render_attachments(record))
+    lines.extend(_render_repeals(record, rel_path, paths))
+    lines.extend(_render_attachments(record, rel_path))
     lines.extend(_render_notes(record))
 
     url = record.get("url", "")
@@ -452,7 +468,52 @@ def _render_changes(record: dict[str, Any]) -> list[str]:
     return lines
 
 
-def _render_attachments(record: dict[str, Any]) -> list[str]:
+def _render_repeals(
+    record: dict[str, Any], rel_path: str, paths: dict[str, str]
+) -> list[str]:
+    """公告附件里的废止清单：逐条列出，能回连的直接给链接。"""
+    entries = record.get("repeal_entries") or []
+    if not entries:
+        return []
+    resolved = sum(1 for entry in entries if entry.get("target_key"))
+    lines = [
+        "## 附件废止清单",
+        "",
+        f"从附件中解析出 **{len(entries)}** 条，回连到库内文件 **{resolved}** 条"
+        "（只认文号或标题完全一致，不做相似度猜测）。",
+        "",
+        "| 行 | 标题 | 文号 | 范围 | 被废止文件 |",
+        "| --- | --- | --- | --- | --- |",
+    ]
+    for entry in entries:
+        target = entry.get("target_key") or ""
+        target_path = paths.get(target) or ""
+        label = f"《{_shorten(entry.get('target_title') or target, 40)}》"
+        if target_path:
+            link = f"[{label}]({_relative_link(rel_path, target_path)})"
+        elif target:
+            link = label
+        else:
+            link = "-"
+        scope = entry.get("scope") or ("全文" if entry.get("kind") == "full" else "部分")
+        lines.append(
+            "| "
+            + " | ".join(
+                [
+                    str(entry.get("row") or ""),
+                    _cell(_shorten(entry.get("title") or "", 60)),
+                    _cell(entry.get("doc_no") or ""),
+                    _cell(scope),
+                    link,
+                ]
+            )
+            + " |"
+        )
+    lines.append("")
+    return lines
+
+
+def _render_attachments(record: dict[str, Any], rel_path: str) -> list[str]:
     attachments = record.get("attachments") or []
     if not attachments:
         return []
@@ -461,7 +522,17 @@ def _render_attachments(record: dict[str, Any]) -> list[str]:
         name = item.get("name") or item.get("url", "")
         ext = item.get("ext", "")
         suffix = f"（{ext}）" if ext else ""
-        lines.append(f"- [{name}]({item.get('url', '')}){suffix}")
+        detail = item.get("extract") or {}
+        if item.get("md_path"):
+            note = "已提取" if detail.get("extracted") else "未提取"
+            if detail.get("catalog_entries"):
+                note += f"，解析出 {detail['catalog_entries']} 条废止清单"
+            link = _relative_link(rel_path, item["md_path"])
+            lines.append(
+                f"- [{name}]({link}){suffix} · {note} · [原件]({item.get('url', '')})"
+            )
+        else:
+            lines.append(f"- [{name}]({item.get('url', '')}){suffix}")
     lines.append("")
     return lines
 
@@ -515,7 +586,15 @@ def _front_matter(
         "summary": record.get("summary") or None,
         "article_count": record.get("article_count") or 0,
         "attachments": [
-            {"name": item.get("name"), "url": item.get("url"), "ext": item.get("ext")}
+            {
+                "name": item.get("name"),
+                "url": item.get("url"),
+                "ext": item.get("ext"),
+                "md_path": item.get("md_path"),
+                "extracted": (item.get("extract") or {}).get("extracted"),
+                "method": (item.get("extract") or {}).get("method"),
+                "catalog_entries": (item.get("extract") or {}).get("catalog_entries"),
+            }
             for item in record.get("attachments") or []
         ],
         "cites": [_compact_ref(ref, cited=False) for ref in cites],
@@ -683,7 +762,7 @@ def _remove_stale(config: AppConfig, keep: set[str]) -> int:
     removed = 0
     for path in root.rglob("*.md"):
         rel = path.relative_to(root).as_posix()
-        if rel == "README.md" or rel.startswith("索引/"):
+        if rel == "README.md" or rel.startswith("索引/") or rel.startswith("附件/"):
             continue
         if rel not in keep:
             path.unlink()
