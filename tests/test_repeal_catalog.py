@@ -270,3 +270,10 @@ def test_scope_in_title_column_is_partial():
     assert parsed is not None
     assert parsed.entries[0].kind == PARTIAL
     assert parsed.entries[0].articles == (2,)
+
+
+def test_kb_link_is_relative_to_index_dir():
+    from tmfkb.catalog import _kb_link
+
+    assert _kb_link("国家税务总局/规范性文件/a.md") == "../国家税务总局/规范性文件/a.md"
+    assert _kb_link("") == ""

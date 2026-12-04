@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 import time
 from dataclasses import dataclass, field
@@ -157,7 +158,9 @@ def analyze_all(
         records = stores[key].load()
         print(f"{source.name}（{source.adapter}）· 记录 {len(records)} 条", file=stream)
 
-        for doc_key in sorted(records):
+        for position, doc_key in enumerate(sorted(records), start=1):
+            if position % 200 == 0:
+                print(f"  … {position}/{len(records)}", file=stream, flush=True)
             record = records[doc_key]
             try:
                 blocks = _body_blocks(config, adapter, record)
@@ -269,6 +272,8 @@ def analyze_all(
                 incoming=incoming.get(doc_key, []),
                 today=today,
                 title=record.get("title"),
+                issue_date=record.get("issue_date"),
+                notes=record.get("notes"),
                 official_basis=record.get("status_official_basis")
                 or BASIS_OFFICIAL,
             )
@@ -453,7 +458,24 @@ def _repeal_entries(
     """把附件里的废止清单解析成条目，并回连到库内文档（只读 sidecar，不联网）。"""
     entries: list[dict[str, Any]] = []
     catalogs: list[dict[str, Any]] = []
+    # 先按名字粗筛：2,780 个附件里只有几百个可能是废止清单。
+    # 只认「废止/失效」，不把「车型目录」「商品清单」也拉进来——它们的 sidecar
+    # 动辄几十兆，全读一遍会让 analyze 卡住几十分钟。
+    hint = re.compile(r"废止|失效")
     for index, item in enumerate(record.get("attachments") or [], start=1):
+        if not hint.search(f"{item.get('name') or ''} {record.get('title') or ''}"):
+            continue
+        # 产品目录（车型、商品清单）的 sidecar 能到几十兆；真正的废止清单
+        # 通常不到 1 MB。先看体积，避免 analyze 被大 JSON 拖死。
+        local = item.get("local_path")
+        if local:
+            sidecar = root / local if not Path(local).is_absolute() else Path(local)
+            sidecar = sidecar.with_name(sidecar.name + ".json")
+            try:
+                if sidecar.stat().st_size > 12 * 1024 * 1024:
+                    continue
+            except OSError:
+                continue
         extracted = load_extracted(store, item, root=root)
         if extracted is None:
             continue
@@ -514,8 +536,11 @@ def evaluate_quality(
 ) -> Quality:
     """0.45 × 元数据完整 + 0.35 × 正文质量 + 0.20 × 标题一致性。"""
     level = record.get("level") or ""
-    # 法律、行政法规、国务院文件本来就没有文号，不该扣分
-    doc_no_expected = level not in ("法律", "行政法规", "国务院文件")
+    # 会计文库是第三方问答/解读，本来就没有文号，正文也常只有几十字；
+    # 拿公文标准去卡它，只会制造一百多条假复核。
+    is_qa = record.get("source") == "myq"
+    # 法律、行政法规、国务院文件、会计资料本来就没有文号，不该扣分
+    doc_no_expected = level not in ("法律", "行政法规", "国务院文件", "会计资料")
     meta_checks = [
         bool(record.get("title")),
         bool(record.get("issue_date")),
@@ -527,10 +552,14 @@ def evaluate_quality(
 
     if body_chars <= 0:
         body = 0.0
+    elif is_qa:
+        body = 1.0
     else:
         body = min(1.0, body_chars / 500)
 
-    consistency = _title_consistency(record.get("list_title"), record.get("title"))
+    consistency = (
+        1.0 if is_qa else _title_consistency(record.get("list_title"), record.get("title"))
+    )
     score = 0.45 * metadata + 0.35 * body + 0.20 * consistency
 
     reasons: list[str] = []
@@ -545,7 +574,7 @@ def evaluate_quality(
         reasons.append("缺少文号")
     if body_chars == 0:
         reasons.append("正文为空")
-    elif body_chars < SHORT_BODY_CHARS:
+    elif not is_qa and body_chars < SHORT_BODY_CHARS:
         reasons.append(f"正文过短（{body_chars} 字，可能是附件页）")
     if consistency < 0.7:
         reasons.append("列表标题与详情标题不一致")
@@ -639,9 +668,10 @@ def collect_reviews(config: AppConfig) -> list[dict[str, Any]]:
     整个冲掉，等于每跑一个源就丢一批待办。
     """
     rows: list[dict[str, Any]] = []
+    known = {source.key for source in config.sources}
     for path in sorted(config.paths.records_dir.glob("*.jsonl")):
-        if path.stat().st_size == 0:
-            continue
+        if path.stat().st_size == 0 or path.stem not in known:
+            continue  # 手工拷贝留下的「fgk 2.jsonl」不能混进复核队列
         for record in RecordStore(path).load().values():
             if not record.get("review"):
                 continue

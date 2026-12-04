@@ -2,7 +2,9 @@
 .venv/
 uv.lock
 
-# 运行期数据：原始页面、记录、SQLite、复核队列、状态、日志（不进 git）
+# 运行期数据全部不进 git：原始页面、附件原件、记录、SQLite、状态、日志
+# 附件原件约 937 MB、raw 约 362 MB，提交会接近 GitHub 的仓库上限；
+# 知识库 knowledge-base/ 是交付物，单独进 git。
 data/
 logs/
 

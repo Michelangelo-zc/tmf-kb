@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import csv
 import posixpath
 import re
 import sys
@@ -89,6 +90,7 @@ def render_attachments(
                 wanted.add(
                     attachment_rel_path(record, index=index, name=item.get("name") or "")
                 )
+            wanted.update(item.get("csv_paths") or [])
         if sources and record.get("source") not in sources:
             continue
         entries = record.get("repeal_entries") or []
@@ -97,6 +99,10 @@ def render_attachments(
                 continue
             rel_path = attachment_rel_path(record, index=index, name=item.get("name") or "")
             target = config.paths.kb_dir / rel_path
+            extracted = load_extracted(store, item, root=config.paths.root)
+            if (item.get("ext") or "").lower() in ("xls", "xlsx") and extracted is not None:
+                item["csv_paths"] = write_csv_files(config.paths.kb_dir, rel_path, extracted)
+                wanted.update(item["csv_paths"])
             text = render_attachment_md(
                 record,
                 item,
@@ -104,7 +110,7 @@ def render_attachments(
                 rel_path=rel_path,
                 parent_rel_path=paths.get(doc_key) or "",
                 entries=[e for e in entries if e.get("attachment_index") == index],
-                extracted=load_extracted(store, item, root=config.paths.root),
+                extracted=extracted,
                 paths=paths,
             )
             if target.is_file() and target.read_text(encoding="utf-8") == text:
@@ -157,6 +163,7 @@ def render_attachment_md(
         "rows": summary.get("rows") or 0,
         "catalog_entries": summary.get("catalog_entries") or len(entries),
         "catalog_resolved": summary.get("catalog_resolved") or 0,
+        "csv_paths": list(item.get("csv_paths") or []),
         "warnings": list(summary.get("warnings") or []),
         "md_path": rel_path,
     }
@@ -169,7 +176,7 @@ def render_attachment_md(
     if not summary.get("extracted"):
         lines.append(
             f"> 该附件未提取到可读内容（{ext or '未知格式'}）。"
-            "原件仍可下载；如需引用其中内容，请人工查阅。"
+            "原件已保存并可下载；如需引用其中内容，请人工查阅。"
         )
     else:
         lines.append(
@@ -201,6 +208,19 @@ def render_attachment_md(
                     "完整数据见原件。"
                 )
             lines.append("")
+        if _has_extra_text(extracted):
+            # 指引类文档：表格只是其中一部分，文字正文不能丢
+            lines.append("## 正文（文字部分）")
+            lines.append("")
+            text = extracted.text
+            truncated = len(text) > MAX_RENDER_CHARS
+            lines.extend(_render_text(text[:MAX_RENDER_CHARS] if truncated else text))
+            if truncated:
+                lines.append(
+                    f"> 正文超过 {MAX_RENDER_CHARS} 字，此处只渲染前 {MAX_RENDER_CHARS} 字；"
+                    "完整内容见原件。"
+                )
+                lines.append("")
     elif extracted is not None and extracted.text.strip():
         lines.append("## 正文")
         lines.append("")
@@ -215,6 +235,15 @@ def render_attachment_md(
                 "完整内容见原件。"
             )
             lines.append("")
+
+    if item.get("csv_paths"):
+        lines.append("## CSV 数据")
+        lines.append("")
+        for path in item.get("csv_paths") or []:
+            label = posixpath.basename(path)
+            link = _relative_link(rel_path, path)
+            lines.append(f"- [{label}]({link})")
+        lines.append("")
 
     if entries:
         lines.extend(_render_entries(entries, rel_path=rel_path, paths=paths or {}))
@@ -232,6 +261,26 @@ def render_attachment_md(
     lines.append(f"> 附件原件由 tmfkb 缓存 · 抓取时间 {item.get('fetched_at') or ''}")
     lines.append("")
     return "\n".join(lines)
+
+
+def _has_extra_text(extracted) -> bool:
+    """表格之外还有没有值得渲染的文字。
+
+    PDF 的 extract_text 会把表格内容也吐出来，直接渲染会重复；只有当文字量
+    明显超过表格单元格总量时，才认为还有正文（例如「指引」的条款说明）。
+    """
+    if extracted.method not in ("docx", "doc", "pdf"):
+        return False
+    text = (extracted.text or "").strip()
+    if not text:
+        return False
+    table_chars = sum(
+        len(cell)
+        for table in extracted.tables
+        for row in table.rows
+        for cell in row
+    )
+    return len(text) > max(600, int(table_chars * 0.9))
 
 
 def _render_text(text: str) -> list[str]:
@@ -280,6 +329,25 @@ def _render_entries(
     return lines
 
 
+def write_csv_files(kb_dir: Path, rel_md_path: str, extracted) -> list[str]:
+    """把 xls/xlsx 的每张表导成 CSV（UTF-8 BOM，Excel 双击不乱码）。"""
+    if extracted is None or not extracted.tables:
+        return []
+    base = rel_md_path[:-3] if rel_md_path.endswith(".md") else rel_md_path
+    paths: list[str] = []
+    multiple = len(extracted.tables) > 1
+    for index, table in enumerate(extracted.tables, start=1):
+        rel = f"{base}.csv" if not multiple else f"{base}-{index:02d}.csv"
+        target = kb_dir / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("w", encoding="utf-8-sig", newline="") as handle:
+            writer = csv.writer(handle, lineterminator="\n")
+            for row in table.rows:
+                writer.writerow([(cell or "").replace("\n", " ") for cell in row])
+        paths.append(rel)
+    return paths
+
+
 def _parent_link(rel_path: str, parent_rel_path: str) -> str:
     return posixpath.relpath(parent_rel_path, posixpath.dirname(rel_path) or ".")
 
@@ -293,9 +361,10 @@ def _remove_stale(config: AppConfig, keep: set[str]) -> int:
     if not root.is_dir():
         return 0
     removed = 0
-    for path in root.rglob("*.md"):
-        rel = path.relative_to(config.paths.kb_dir).as_posix()
-        if rel not in keep:
-            path.unlink()
-            removed += 1
+    for pattern in ("*.md", "*.csv"):
+        for path in root.rglob(pattern):
+            rel = path.relative_to(config.paths.kb_dir).as_posix()
+            if rel not in keep:
+                path.unlink()
+                removed += 1
     return removed

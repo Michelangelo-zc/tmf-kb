@@ -537,3 +537,18 @@ def test_select_documents_p0():
         "fgk/b",
         "fgk/c",
     }
+
+
+def test_select_documents_sets():
+    from tmfkb.attachments import select_documents
+
+    records = {
+        "fgk/a": {"doc_key": "fgk/a", "title": "增值税申报表", "attachments": [{"name": "表.xls", "ext": "xls"}]},
+        "fgk/b": {"doc_key": "fgk/b", "title": "跨境资金操作指引", "attachments": [{"name": "指引.pdf", "ext": "pdf"}]},
+        "fgk/c": {"doc_key": "fgk/c", "title": "某公告", "attachments": [{"name": "资料.rar", "ext": "rar"}]},
+        "fgk/d": {"doc_key": "fgk/d", "title": "关于废止某文件的公告", "attachments": [{"name": "目录.xls", "ext": "xls"}]},
+    }
+    assert {r["doc_key"] for r in select_documents(records, mode="p1")} == {"fgk/a"}
+    assert {r["doc_key"] for r in select_documents(records, mode="p2")} == {"fgk/b"}
+    assert {r["doc_key"] for r in select_documents(records, mode="p3")} == {"fgk/c"}
+    assert {r["doc_key"] for r in select_documents(records, mode="p0")} == {"fgk/d"}

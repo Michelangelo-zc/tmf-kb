@@ -70,6 +70,7 @@ def run_update(
     sources: list[str] | None = None,
     full: bool = False,
     dry_run: bool = False,
+    pages: int | None = None,
     out: TextIO | None = None,
 ) -> UpdateStats:
     stream = out or sys.stdout
@@ -89,7 +90,7 @@ def run_update(
         result = crawl_source(
             config,
             key,
-            pages=MAX_PAGES,
+            pages=pages or MAX_PAGES,
             skip_known=not full,
             # 全量模式下连同详情页一起重取（fgk 的 load_document 不发请求，
             # 只是把列表 JSON 重新序列化；safe 的原始页面本身就是详情页）
@@ -132,7 +133,7 @@ def run_update(
         return stats
 
     print("\n── 附件下载与解析 ─────────────────────────────", file=stream)
-    attached = fetch_attachments(config, sources=keys, mode="p0")
+    attached = fetch_attachments(config, sources=keys, mode="all")
     stats.attachments = attached.extracted
     # 附件下载失败不算整轮失败：老链接失效很常见，记录与正文仍然可用
     stats.attachment_failed = attached.failed
@@ -358,8 +359,9 @@ def _load_records(config: AppConfig, source_key: str) -> dict[str, dict[str, Any
 
 def _titles(config: AppConfig) -> dict[str, str]:
     titles: dict[str, str] = {}
+    known = {source.key for source in config.sources}
     for path in sorted(config.paths.records_dir.glob("*.jsonl")):
-        if path.stat().st_size:
+        if path.stat().st_size and path.stem in known:
             for doc_key, record in RecordStore(path).load().items():
                 titles[doc_key] = record.get("title") or ""
     return titles

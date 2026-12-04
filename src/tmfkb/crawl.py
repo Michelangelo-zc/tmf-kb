@@ -183,6 +183,13 @@ def crawl_source(
             state.mark_seen(record["doc_key"], issue_date=item.issue_date)
             if item.issue_date and (watermark is None or item.issue_date > watermark):
                 watermark = item.issue_date
+            if stats.items % 100 == 0:
+                print(
+                    f"  … 已扫描 {stats.items} 条（第 {adapter.pages_read} 页）· "
+                    f"新增 {stats.added} · 已知跳过 {stats.skipped_known}",
+                    file=stream,
+                    flush=True,
+                )
             continue
 
         detail_page, detail_path, detail_sha = _fetch_detail(

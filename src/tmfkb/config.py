@@ -332,7 +332,7 @@ class AttachmentConfig:
     """
 
     #: 单个附件体积上限。超过就跳过并记一条警告，不硬拽。
-    max_bytes: int = 50 * 1024 * 1024
+    max_bytes: int = 64 * 1024 * 1024
     #: 一个表格最多渲染多少行。车型目录能有几万行，全渲染会把 Markdown 撑爆。
     max_rows: int = 5000
     #: .doc / .wps 的转换器：auto 按平台挑（soffice → textutil）；none 表示不转

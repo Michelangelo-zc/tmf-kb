@@ -34,9 +34,11 @@ from .store import RecordStore, atomic_write_text
 CLAUSE_COLUMNS = (
     "from_id",
     "from_title",
+    "from_md_link",
     "from_article",
     "to_id",
     "to_title",
+    "to_md_link",
     "to_article",
     "kind",
     "quote",
@@ -49,6 +51,8 @@ ATTACHMENT_COLUMNS = (
     "ext",
     "url",
     "md_path",
+    "md_link",
+    "csv_links",
     "extracted",
     "method",
     "chars",
@@ -62,6 +66,7 @@ ATTACHMENT_COLUMNS = (
 REPEAL_COLUMNS = (
     "from_id",
     "from_title",
+    "from_md_link",
     "attachment",
     "row",
     "title",
@@ -71,6 +76,7 @@ REPEAL_COLUMNS = (
     "articles",
     "target_id",
     "target_title",
+    "target_md_link",
     "match",
     "confidence",
 )
@@ -90,6 +96,7 @@ CATALOG_COLUMNS = (
     "source",
     "source_url",
     "md_path",
+    "md_link",
     "cites",
     "cited_by",
     "article_count",
@@ -167,6 +174,7 @@ def build_catalog(config: AppConfig, *, out: TextIO | None = None) -> CatalogSta
     stats.files.append(
         _write(index_dir / "废止清单.md", _render_repeals_md(repeal_rows, records))
     )
+    stats.files.append(_write(index_dir / "README.md", _render_index_readme()))
 
     print(
         f"索引：{stats.documents} 篇 · 条文引用 {stats.clause_refs} 条"
@@ -218,6 +226,7 @@ def _row(record: dict[str, Any], cited_by: dict[str, int]) -> dict[str, Any]:
         "source": SITE_DIRS.get(record.get("source") or "", record.get("source") or ""),
         "source_url": record.get("url") or "",
         "md_path": record.get("md_path") or "",
+        "md_link": _md_link(record),
         "cites": len([r for r in record.get("clause_refs") or [] if r.get("resolved")]),
         "cited_by": cited_by.get(record.get("doc_key") or "", 0),
         "article_count": record.get("article_count") or 0,
@@ -333,6 +342,7 @@ def _render_by_status(
 
 def _clause_rows(records: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
+    paths = {key: record.get("md_path") or "" for key, record in records.items()}
     for doc_key, record in sorted(records.items()):
         for ref in record.get("clause_refs") or []:
             if not ref.get("resolved"):
@@ -341,9 +351,11 @@ def _clause_rows(records: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
                 {
                     "from_id": doc_key,
                     "from_title": record.get("title") or "",
+                    "from_md_link": _kb_link(paths.get(doc_key)),
                     "from_article": ref.get("from_article") or "",
                     "to_id": ref.get("to_key") or "",
                     "to_title": ref.get("to_title") or "",
+                    "to_md_link": _kb_link(paths.get(ref.get("to_key") or "")),
                     "to_article": ref.get("to_article") or "",
                     "kind": ref.get("kind") or "",
                     "quote": ref.get("quote") or "",
@@ -416,6 +428,43 @@ def _unresolved_rank(records: dict[str, dict[str, Any]]) -> list[tuple[str, int]
     return sorted(counts.items(), key=lambda item: (-item[1], item[0]))
 
 
+def _render_index_readme() -> str:
+    return """# 索引使用说明
+
+本目录是 `tmfkb catalog` 生成的派生索引，随时可以重建，不要手工编辑。
+
+## 文件
+
+| 文件 | 用途 |
+| --- | --- |
+| `全部文件.csv` | 全部文档的机读总表 |
+| `全部文件.md` | 按来源、效力层级分组的可点目录 |
+| `按税种.md` / `按状态.md` | 按业务领域 / 效力状态找文件 |
+| `条文引用.csv` / `条文引用.md` | 条文级双向引用明细 |
+| `附件索引.csv` | 每个附件的提取状态、CSV、Markdown 路径 |
+| `废止清单.csv` / `废止清单.md` | 附件里解析出的逐条废止记录 |
+| `更新记录.md` | 每周更新日记 |
+
+## 路径怎么拼
+
+CSV 里有两套路径：
+
+- `md_path`：相对 `knowledge-base/`，如 `国家税务总局/规范性文件/a.md`；
+- `md_link`：相对**本目录**，如 `../国家税务总局/规范性文件/a.md`。
+
+从本目录打开 CSV 时，用 `md_link` 直接拼接即可找到文件；
+脚本以知识库根为基准时用 `md_path`。附件另有 `csv_links`，
+废止清单/条文引用另有 `from_md_link`、`target_md_link`。
+
+## 给 Agent 的读法
+
+1. 先读 `全部文件.csv` 的 `title` / `doc_no` / `status` / `tax_types` 做筛选；
+2. 用 `md_link` 打开目标 Markdown，front matter 里有 `id`、`source_url`、`cites`、`cited_by`；
+3. 需要附件时查 `附件索引.csv`，用 `doc_id` 关联父文档；
+4. 判断某文件是否被废止，查 `废止清单.csv` 的 `target_id`。
+"""
+
+
 def _attachment_rows(records: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for doc_key, record in sorted(records.items()):
@@ -429,6 +478,8 @@ def _attachment_rows(records: dict[str, dict[str, Any]]) -> list[dict[str, Any]]
                     "ext": item.get("ext") or "",
                     "url": item.get("url") or "",
                     "md_path": item.get("md_path") or "",
+                    "md_link": _kb_link(item.get("md_path")),
+                    "csv_links": " ".join(_kb_link(path) for path in item.get("csv_paths") or []),
                     "extracted": "是" if detail.get("extracted") else "",
                     "method": detail.get("method") or "",
                     "chars": detail.get("chars") or 0,
@@ -444,12 +495,14 @@ def _attachment_rows(records: dict[str, dict[str, Any]]) -> list[dict[str, Any]]
 
 def _repeal_rows(records: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
+    paths = {key: record.get("md_path") or "" for key, record in records.items()}
     for doc_key, record in sorted(records.items()):
         for entry in record.get("repeal_entries") or []:
             rows.append(
                 {
                     "from_id": doc_key,
                     "from_title": record.get("title") or "",
+                    "from_md_link": _kb_link(paths.get(doc_key)),
                     "attachment": entry.get("attachment_name") or "",
                     "row": entry.get("row") or "",
                     "title": entry.get("title") or "",
@@ -459,6 +512,7 @@ def _repeal_rows(records: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
                     "articles": "、".join(str(a) for a in entry.get("articles") or []),
                     "target_id": entry.get("target_key") or "",
                     "target_title": entry.get("target_title") or "",
+                    "target_md_link": _kb_link(paths.get(entry.get("target_key") or "")),
                     "match": entry.get("match") or "",
                     "confidence": entry.get("confidence") or "",
                 }
@@ -565,7 +619,15 @@ def _link(row: dict[str, Any]) -> str:
 
 
 def _md_link(record: dict[str, Any]) -> str:
-    path = record.get("md_path") or ""
+    return _kb_link(record.get("md_path"))
+
+
+def _kb_link(path: str | None) -> str:
+    """相对**索引目录**的链接。Agent 从 索引/xxx.csv 打开时可直接拼接。
+
+    索引文件里如果只写 `国家税务总局/...md`，读 CSV 的程序会按 CSV 所在目录
+    解析成 `索引/国家税务总局/...`，必然找不到文件。
+    """
     return f"../{path}" if path else ""
 
 

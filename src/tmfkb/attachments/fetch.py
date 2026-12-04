@@ -32,8 +32,8 @@ from .extract import Extracted, Table, extract_bytes, read_attachment
 #: sidecar 结构版本。字段改名时靠它识别旧文件。
 SIDECAR_SCHEMA = 1
 
-#: 暂不自动解析的格式。下载了也读不了，只会白占空间。
-ARCHIVE_EXTS = frozenset({"rar", "zip", "7z", "gz", "tar"})
+#: 只保存原件、不解析的格式。压缩包不展开；wps 暂不转换。
+SAVE_ONLY_EXTS = frozenset({"rar", "zip", "7z", "gz", "tar", "wps"})
 
 #: 文件名里不能出现的字符
 _ILLEGAL = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
@@ -48,6 +48,7 @@ class FetchStats:
     cached: int = 0
     failed: int = 0
     skipped: int = 0
+    saved_only: int = 0
     extracted: int = 0
     empty: int = 0
     rows: int = 0
@@ -106,6 +107,15 @@ def _slug(name: str, limit: int = 60) -> str:
 _P0_TITLE = re.compile(r"废止|失效|目录|清单")
 _P0_ATTACHMENT = re.compile(r"废止|失效")
 
+#: P1：申报表、税率表、计算公式（表格类）
+_P1 = re.compile(r"申报表|税率表|税率|计算公式|计算表|表单|表样|附表|明细表|一览表|申报")
+
+#: P2：指引、规程、办法等全文类
+_P2 = re.compile(r"指引|规程|办法|规则|制度|规范|指南|手册|操作|流程|标准|细则")
+
+#: P3：只保存原件的格式
+_P3_EXTS = frozenset({"rar", "zip", "7z", "gz", "tar", "wps"})
+
 
 def is_p0(record: dict[str, Any]) -> bool:
     """P0：废止/失效/目录/清单类文档。
@@ -121,16 +131,42 @@ def is_p0(record: dict[str, Any]) -> bool:
     )
 
 
+def is_p1(record: dict[str, Any]) -> bool:
+    if _P1.search(record.get("title") or ""):
+        return True
+    return any(_P1.search(item.get("name") or "") for item in record.get("attachments") or [])
+
+
+def is_p2(record: dict[str, Any]) -> bool:
+    if _P2.search(record.get("title") or ""):
+        return True
+    return any(_P2.search(item.get("name") or "") for item in record.get("attachments") or [])
+
+
+def is_p3(record: dict[str, Any]) -> bool:
+    return any(
+        (item.get("ext") or "").lower() in _P3_EXTS
+        for item in record.get("attachments") or []
+    )
+
+
 def select_documents(
     records: dict[str, dict[str, Any]], *, mode: str
 ) -> list[dict[str, Any]]:
-    selected = [
+    matchers = {
+        "p0": is_p0,
+        "p1": is_p1,
+        "p2": is_p2,
+        "p3": is_p3,
+    }
+    if mode != "all" and mode not in matchers:
+        raise TmfkbError(f"未知的附件范围 {mode!r}（只支持 p0 / p1 / p2 / p3 / all）")
+    match = matchers.get(mode)
+    return [
         record
         for _, record in sorted(records.items())
-        if record.get("attachments")
-        and (mode == "all" or is_p0(record))
+        if record.get("attachments") and (match is None or match(record))
     ]
-    return selected
 
 
 # ── 下载 + 解析 ──────────────────────────────────────────────
@@ -205,8 +241,8 @@ def fetch_attachments(
 ) -> FetchStats:
     """下载并解析附件。单条失败不中断整批，失败原因写进记录。"""
     stream = out or sys.stdout
-    if mode not in ("p0", "all"):
-        raise TmfkbError(f"未知的附件范围 {mode!r}（只支持 p0 / all）")
+    if mode not in ("p0", "p1", "p2", "p3", "all"):
+        raise TmfkbError(f"未知的附件范围 {mode!r}（只支持 p0 / p1 / p2 / p3 / all）")
 
     started = time.monotonic()
     stats = FetchStats()
@@ -296,16 +332,43 @@ def _process_document(
         )
         prefix = f"[{index}]"
 
-        # 压缩包装不了，也不值得下载：明确标注，不假装提取过
-        if ext in ARCHIVE_EXTS:
-            stats.skipped += 1
+        # 压缩包 / wps：只保存原件，不解析。原件本身就是交付物的一部分。
+        if ext in SAVE_ONLY_EXTS:
+            stats.saved_only += 1
+            saved = _save_only(
+                fetcher,
+                item,
+                binary,
+                stats,
+                refresh=refresh,
+                max_bytes=max_bytes,
+                referer=record.get("url"),
+            )
+            if not saved:
+                item["extract"] = {
+                    "kind": "error",
+                    "method": "none",
+                    "extracted": False,
+                    "note": "下载失败",
+                }
+                changed = True
+                continue
+            item["local_path"] = _relative(binary, config.paths.root)
+            item["sha256"] = _sha256(binary)
+            item["bytes"] = binary.stat().st_size
+            item["fetched_at"] = utc_now_iso()
+            note = (
+                "压缩包原件已保存，未展开（rar/zip 暂不自动解析）"
+                if ext != "wps"
+                else "wps 原件已保存，未解析"
+            )
             item["extract"] = {
-                "kind": "archive",
+                "kind": "archive" if ext != "wps" else "binary",
                 "method": "none",
                 "extracted": False,
-                "note": "压缩包未展开（rar/zip 暂不支持自动解析）",
+                "note": note,
             }
-            print(f"  {prefix} 跳过压缩包 {name}", file=stream)
+            print(f"  {prefix} 保存原件 {name}（未解析）", file=stream)
             changed = True
             continue
 
@@ -413,10 +476,38 @@ def _process_document(
 # ── 输出 ─────────────────────────────────────────────────────
 
 
+def _save_only(
+    fetcher: Fetcher,
+    item: dict[str, Any],
+    binary: Path,
+    stats: FetchStats,
+    *,
+    refresh: bool,
+    max_bytes: int,
+    referer: str | None = None,
+) -> bool:
+    """只保存原件：缓存命中就不重下，否则下载。返回是否成功。"""
+    if binary.is_file() and not refresh:
+        stats.cached += 1
+        return True
+    try:
+        fetched = fetcher.get_binary(
+            item.get("url") or "", referer=referer, max_bytes=max_bytes
+        )
+    except FetchError as exc:
+        stats.failures.append((item.get("url") or "", str(exc)))
+        stats.failed += 1
+        return False
+    binary.parent.mkdir(parents=True, exist_ok=True)
+    binary.write_bytes(fetched.raw)
+    stats.downloaded += 1
+    return True
+
+
 def _print_summary(stream: TextIO, stats: FetchStats, root: Path, project_root: Path) -> None:
     print(
         f"完成：文档 {stats.docs} · 附件 {stats.attachments} · "
-        f"下载 {stats.downloaded} · 缓存 {stats.cached} · 跳过 {stats.skipped} · "
+        f"下载 {stats.downloaded} · 缓存 {stats.cached} · 只保存 {stats.saved_only} · "
         f"失败 {stats.failed}",
         file=stream,
     )

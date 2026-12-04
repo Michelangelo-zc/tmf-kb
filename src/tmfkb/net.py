@@ -18,7 +18,7 @@ import re
 import time
 from dataclasses import dataclass
 from typing import Callable
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import requests
 
@@ -48,6 +48,13 @@ _ENCODING_ALIASES = {
 }
 
 _META_CHARSET = re.compile(rb"""charset\s*=\s*["']?\s*([\w-]+)""", re.I)
+
+# 税务总局的附件下载有一步 Cookie 校验：先返回一段 JS，设置 C3VK 再跳回原地址。
+# 这不是验证码，也不是登录，只是站点自己的防直连机制；浏览器会自动完成。
+# 我们按同样的方式带着它给的 Cookie 再请求一次，不伪造浏览器指纹、不绕验证码。
+_CHALLENGE_URL = re.compile(r'window\.open\("([^"]+)"')
+_CHALLENGE_COOKIE = re.compile(r'cookie="([^"]+)"')
+_CHALLENGE_HOSTS = (".chinatax.gov.cn",)
 
 
 class FetchError(TmfkbError):
@@ -303,6 +310,9 @@ class Fetcher:
         except requests.RequestException as exc:
             raise _Retryable(f"{type(exc).__name__}: {exc}") from exc
 
+        raw = self._solve_cookie_challenge(
+            raw, url=final_url, referer=referer, max_bytes=max_bytes
+        )
         elapsed_ms = int((time.monotonic() - started) * 1000)
         if status == 429:
             raise _Retryable("HTTP 429，被限速了")
@@ -386,6 +396,9 @@ class Fetcher:
         except requests.RequestException as exc:
             raise _Retryable(f"{type(exc).__name__}: {exc}") from exc
 
+        raw = self._solve_cookie_challenge(
+            raw, url=final_url, referer=referer, max_bytes=self.http.max_page_bytes
+        )
         elapsed_ms = int((time.monotonic() - started) * 1000)
 
         if status == 429:
@@ -409,7 +422,44 @@ class Fetcher:
             sha256=hashlib.sha256(raw).hexdigest(),
         )
 
-    def _read_capped(self, response: requests.Response, url: str) -> bytes:
+    def _solve_cookie_challenge(
+        self, raw: bytes, *, url: str, referer: str | None, max_bytes: int
+    ) -> bytes:
+        """识别并完成「设置 Cookie 后跳转」的附件下载校验，单次、有限。"""
+        host = (urlparse(url).hostname or "").lower()
+        if not any(host.endswith(suffix) for suffix in _CHALLENGE_HOSTS):
+            return raw
+        if b"window.open" not in raw or b"cookie=" not in raw:
+            return raw
+        try:
+            text = raw.decode("utf-8", errors="ignore")
+            target = _CHALLENGE_URL.search(text)
+            cookie = _CHALLENGE_COOKIE.search(text)
+            if not target or not cookie:
+                return raw
+            pair = cookie.group(1).split(";")[0]
+            name, _, value = pair.partition("=")
+            if not name or not value:
+                return raw
+            self.session.cookies.set(name.strip(), value.strip(), domain=host)
+            target_url = urljoin(url, target.group(1))
+            self.throttle.wait(target_url)
+            with self.session.get(
+                target_url,
+                timeout=(self.http.timeout_connect, self.http.timeout_read),
+                stream=True,
+                allow_redirects=True,
+                headers={"Referer": referer or url},
+            ) as response:
+                if response.status_code >= 400:
+                    return raw
+                return self._read_capped(response, target_url, limit=max_bytes)
+        except Exception:  # noqa: BLE001 —— 校验失败就保留原响应，交给上层记警告
+            return raw
+
+    def _read_capped(
+        self, response: requests.Response, url: str, *, limit: int | None = None
+    ) -> bytes:
         """分块读，超过上限立刻停。避免一个坏页面把内存吃光。"""
         chunks: list[bytes] = []
         total = 0
@@ -417,10 +467,9 @@ class Fetcher:
             if not chunk:
                 continue
             total += len(chunk)
-            if total > self.http.max_page_bytes:
-                raise FetchError(
-                    f"页面超过体积上限 {self.http.max_page_bytes} 字节：{url}"
-                )
+            cap = limit if limit is not None else self.http.max_page_bytes
+            if total > cap:
+                raise FetchError(f"页面超过体积上限 {cap} 字节：{url}")
             chunks.append(chunk)
         return b"".join(chunks)
 

@@ -169,14 +169,28 @@ def test_unresolved_citation_is_recorded_not_guessed():
 
 def test_repeal_creates_edge():
     relations, _ = build(
-        changes=[ChangeRef(action="repeal", title="银行外汇业务尽职免责规定（试行）", article_no=None, evidence="予以废止")]
+        changes=[
+            ChangeRef(
+                action="repeal",
+                title="银行外汇业务尽职免责规定（试行）",
+                article_no=None,
+                evidence="《银行外汇业务尽职免责规定（试行）》同时废止",
+            )
+        ]
     )
     assert relations[0]["type"] == REPEALS
 
 
 def test_amend_creates_edge():
     relations, _ = build(
-        changes=[ChangeRef(action="amend", title="银行外汇业务尽职免责规定（试行）", article_no=3, evidence="修改为")]
+        changes=[
+            ChangeRef(
+                action="amend",
+                title="银行外汇业务尽职免责规定（试行）",
+                article_no=3,
+                evidence="将《银行外汇业务尽职免责规定（试行）》第三条修改为",
+            )
+        ]
     )
     assert relations[0]["type"] == AMENDS
 
@@ -243,3 +257,33 @@ def test_ref_article_beyond_indexed_count_is_rejected():
     assert out[0]["resolved"] is False
     assert out[0]["to_key"] is None
     assert "条号越界" in out[0]["reason"]
+
+
+def test_repeal_exclusion_is_ignored():
+    """「除《X》……以外，其他一律废止」不是在废止 X。"""
+    relations, _ = build(
+        changes=[
+            ChangeRef(
+                action="repeal",
+                title="银行外汇业务尽职免责规定（试行）",
+                article_no=None,
+                evidence="除《银行外汇业务尽职免责规定（试行）》以外，其他文件一律废止",
+            )
+        ]
+    )
+    assert relations == []
+
+
+def test_repeal_without_book_title_is_ignored():
+    """句子里没有《标题》时，不凭相似度建废止边。"""
+    relations, _ = build(
+        changes=[
+            ChangeRef(
+                action="repeal",
+                title="银行外汇业务尽职免责规定（试行）",
+                article_no=None,
+                evidence="以前执行的相关规定同时废止",
+            )
+        ]
+    )
+    assert relations == []

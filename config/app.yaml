@@ -57,8 +57,8 @@ attachments:
   # 这一组只管「抓多大、渲染多少行、老式 .doc 用谁转」，站点地址仍然只在
   # sources.yaml 里。详见 docs/attachments.md。
 
-  # 单个附件体积上限（字节）。50 MiB。超过就跳过并记警告，不硬拽。
-  max_bytes: 52428800
+  # 单个附件体积上限（字节）。64 MiB。超过就跳过并记警告，不硬拽。
+  max_bytes: 67108864
 
   # 单个表格最多渲染多少行。车型目录能有几万行，全渲染会把 Markdown 撑爆。
   max_rows: 5000

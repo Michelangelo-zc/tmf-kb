@@ -57,6 +57,10 @@ MIN_TEXT_CHARS = 20
 #: 全量还原会把一次抓取拖成几十分钟；后面的页仍提取纯文本，内容不丢。
 PDF_TABLE_PAGE_LIMIT = 30
 
+#: 超过这么多页的 PDF 直接走 pypdf 文本提取，不碰 pdfplumber。
+#: pdfplumber 在几百页的统计制度/指引上会卡住几十分钟，文本照样要得到。
+PDF_PLUMBER_PAGE_LIMIT = 40
+
 _WHITESPACE = re.compile(r"\s+")
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 _HYPERLINK = re.compile(r'HYPERLINK\s+"[^"]*"(?:\s*\\?[a-zA-Z]\s*"[^"]*")*')
@@ -187,11 +191,41 @@ def extract_bytes(
 
 
 def _extract_pdf(data: bytes, *, max_rows: int) -> Extracted:
-    """优先 pdfplumber（能还原表格），退回 pypdf（只有文本）。"""
+    """小文档用 pdfplumber（能还原表格）；大文档用 pypdf 只提文本。
+
+    实测几百页的 PDF 交给 pdfplumber 会卡住几十分钟，而这类「制度/指引」
+    的核心是文字。宁可没有表格，也不能让一次抓取停在一份文件上。
+    """
+    warnings: list[str] = []
+    pages = 0
+    reader = None
+
+    try:
+        from pypdf import PdfReader  # type: ignore
+
+        reader = PdfReader(io.BytesIO(data))
+        pages = len(reader.pages)
+    except Exception as exc:  # noqa: BLE001 —— 坏 PDF 交给下面的 warning
+        warnings.append(f"PDF 打不开：{type(exc).__name__}")
+
+    if reader is not None and pages > PDF_PLUMBER_PAGE_LIMIT:
+        text_parts = [page.extract_text() or "" for page in reader.pages]
+        text = _join_text(text_parts)
+        warnings.append(
+            f"PDF 共 {pages} 页，页数较多：只提取文本，未还原表格"
+        )
+        if len(text.strip()) < MIN_TEXT_CHARS:
+            warnings.append("PDF 没提取到文字，可能是扫描件；需 OCR 才能读")
+            return Extracted(
+                kind="empty", method=METHOD_PDF, pages=pages, warnings=tuple(warnings)
+            )
+        return Extracted(
+            kind="text", method=METHOD_PDF_TEXT, text=text, pages=pages,
+            warnings=tuple(warnings),
+        )
+
     tables: list[Table] = []
     text_parts: list[str] = []
-    pages = 0
-    warnings: list[str] = []
 
     try:
         import pdfplumber  # type: ignore
@@ -212,14 +246,13 @@ def _extract_pdf(data: bytes, *, max_rows: int) -> Extracted:
                 warnings.append(
                     f"PDF 共 {pages} 页，只对前 {PDF_TABLE_PAGE_LIMIT} 页做了表格还原"
                 )
-    else:
-        from pypdf import PdfReader  # type: ignore
-
-        reader = PdfReader(io.BytesIO(data))
-        pages = len(reader.pages)
-        for page in reader.pages:
-            text_parts.append(page.extract_text() or "")
+    elif reader is not None:
+        text_parts = [page.extract_text() or "" for page in reader.pages]
         warnings.append("未安装 pdfplumber，PDF 只提取了文本，没有表格")
+    else:
+        return Extracted(
+            kind="empty", method=METHOD_PDF, pages=pages, warnings=tuple(warnings)
+        )
 
     text = _join_text(text_parts)
     if len(text.strip()) < MIN_TEXT_CHARS and not tables:

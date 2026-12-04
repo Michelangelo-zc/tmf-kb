@@ -227,6 +227,8 @@ def build_relations(
 
     # 2) 废止 / 修改
     for change in changes:
+        if not _explicit_change(change.title, change.evidence):
+            continue
         rel_type = REPEALS if change.action == "repeal" else AMENDS
         target_title = change.title or (change.evidence[:40])
         add(rel_type, index.resolve(change.title), target_title, change.evidence)
@@ -244,6 +246,37 @@ def build_relations(
 
     relations.sort(key=lambda item: (item["type"], item["to_key"]))
     return relations, unresolved
+
+
+def _explicit_change(title: str, evidence: str) -> bool:
+    """正文里的废止/修改句，只有「《标题》」明确出现才算数。
+
+    合规语料里大量句子带「废止」但不是「这份文件废止那份文件」：
+
+      · 除《企业所得税法》……以外，其他优惠政策一律废止（被废止的是别的）
+      · 本办法施行后，《某通知》（文号）同时废止（列的是别人）
+      · 以前执行的有关规定停止执行（没有文件名）
+
+    以前这些句子会被抽成 repeals 边，给《企业所得税法》《海关法》挂上
+    「2012 年废止」这种日期。规则收紧后，宁可少一条边，也不给大法挂错日期。
+    """
+    compact_title = re.sub(r"\s+", "", title or "")
+    compact_evidence = re.sub(r"\s+", "", evidence or "")
+    if len(compact_title) < 4:
+        return False
+    needle = f"《{compact_title}》"
+    position = compact_evidence.find(needle)
+    if position < 0:
+        return False
+    before = compact_evidence[max(0, position - 16) : position]
+    after = compact_evidence[position + len(needle) : position + len(needle) + 24]
+    if "除" in before and ("以外" in after or "除外" in after):
+        return False
+    if "尚未" in after and "废止" in after:
+        return False
+    if "拟" in before or "建议" in before:
+        return False
+    return True
 
 
 def build_same_doc_edges(records: Iterable[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:

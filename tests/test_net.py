@@ -224,3 +224,52 @@ def test_fetched_carries_fingerprint():
     assert len(fetched.sha256) == 64
     assert fetched.bytes == len(b"<html>abc</html>")
     assert fetched.text == "<html>abc</html>"
+
+
+class _Cookies:
+    def __init__(self) -> None:
+        self.items: list[tuple[str, str, str | None]] = []
+
+    def set(self, name: str, value: str, domain: str | None = None) -> None:
+        self.items.append((name, value, domain))
+
+
+class _ChallengeSession(FakeSession):
+    def __init__(self, results: list) -> None:
+        super().__init__(results)
+        self.cookies = _Cookies()
+
+
+def test_cookie_challenge_is_solved_once():
+    challenge = (
+        '<script>window.open("/files/a.docx", "_self");'
+        'window.document.cookie="C3VK=123456; path=/; max-age=300;"</script>'
+    ).encode("utf-8")
+    session = _ChallengeSession([FakeResponse(body=b"PK\x03\x04real-file")])
+    fetcher = Fetcher(
+        make_http(),
+        session=session,
+        throttle=HostThrottle(0.0),
+        sleep=lambda _: None,
+        clock=lambda: 0.0,
+    )
+    solved = fetcher._solve_cookie_challenge(
+        challenge,
+        url="https://fgk.chinatax.gov.cn/a/files/a.docx",
+        referer="https://fgk.chinatax.gov.cn/a/content.html",
+        max_bytes=1024,
+    )
+    assert solved == b"PK\x03\x04real-file"
+    assert session.cookies.items[0][:2] == ("C3VK", "123456")
+
+
+def test_cookie_challenge_ignores_other_hosts():
+    challenge = b'<script>window.open("/x","_self");window.document.cookie="a=1"</script>'
+    session = _ChallengeSession([])
+    fetcher = Fetcher(make_http(), session=session, throttle=HostThrottle(0.0))
+    assert (
+        fetcher._solve_cookie_challenge(
+            challenge, url="https://example.com/a", referer=None, max_bytes=1024
+        )
+        == challenge
+    )

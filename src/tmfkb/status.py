@@ -51,6 +51,12 @@ EVENT_AMEND = "修改"
 
 _DATE = re.compile(r"(\d{4})\s*[-年/]\s*(\d{1,2})\s*[-月/]\s*(\d{1,2})")
 
+#: 「日期 …（24 字以内）… 废止/失效」才算失效日期，避免把发布日期当废止日
+_DATE_TO_REPEAL = re.compile(
+    r"(\d{4})\s*[年./\-]\s*(\d{1,2})\s*[月./\-]\s*(\d{1,2})\s*日?"
+    r"[^。；]{0,24}?(?:废止|失效|停止执行)"
+)
+
 #: 站点直接在标题前加的状态标记，例如「（已废止）外商投资企业外汇登记管理暂行办法」。
 #: 只认括号里的写法 —— 「关于废止《X》的决定」是在废止别人，不是自己被废止。
 _TITLE_MARKERS = ("（已废止）", "(已废止)", "（已失效）", "(已失效)", "（失效）", "(失效)")
@@ -74,6 +80,24 @@ def normalize_official(raw: str | None) -> str | None:
     if "有效" in text:
         return STATUS_VALID
     return None
+
+
+def date_from_notes(notes: str | None, *, issue_date: str | None = None) -> str | None:
+    """从官方注释里取「自某日起废止」的日期。
+
+    注释里也可能出现发布日、修订日；只认日期后面紧跟「废止/失效/停止执行」
+    的那一句，并丢弃早于成文日期的候选。
+    """
+    text = notes or ""
+    best: str | None = None
+    for match in _DATE_TO_REPEAL.finditer(text):
+        year, month, day = match.groups()
+        value = f"{year}-{int(month):02d}-{int(day):02d}"
+        if issue_date and value < issue_date:
+            continue
+        if best is None or value < best:
+            best = value
+    return best
 
 
 def marker_status(title: str | None) -> str | None:
@@ -112,6 +136,8 @@ def derive(
     today: str,
     title: str | None = None,
     official_basis: str = BASIS_OFFICIAL,
+    issue_date: str | None = None,
+    notes: str | None = None,
 ) -> dict[str, Any]:
     """算出状态相关的全部字段。返回可直接写进记录的 dict。"""
     refs = list(incoming)
@@ -161,8 +187,10 @@ def derive(
     marked = marker_status(title)
     if normalized:
         status, basis = normalized, official_basis
-        if normalized in (STATUS_REPEALED, STATUS_PARTIAL):
-            expire_date = expire_date or date_from_text(official) or effective_date
+        if normalized == STATUS_REPEALED:
+            # 官方只写「全文废止」时通常没有日期；不能拿**生效日期**当失效日期，
+            # 那会把「2008 年生效」写成「2008 年失效」。有废止文件日期就用它。
+            expire_date = date_from_text(official) or expire_date
     elif marked:
         status, basis = marked, BASIS_TITLE
     elif repeals:
@@ -174,6 +202,20 @@ def derive(
         status, basis = STATUS_NOT_YET, BASIS_OFFICIAL
     else:
         status, basis = STATUS_VALID, BASIS_ASSUMED
+
+    # 官方注释里常写「自 2026 年 1 月 1 日起，全文废止」，日期就在这句话里。
+    # 只从废止/失效句子里取，且不能早于成文日期。
+    if status == STATUS_REPEALED and not expire_date:
+        expire_date = date_from_notes(notes, issue_date=issue_date)
+
+    # 只有「已废止」才拥有失效日期与废止文件。现行有效/已修改/部分失效
+    # 带着 expire_date 是自相矛盾的，也是上一版最刺眼的数据问题。
+    if status != STATUS_REPEALED:
+        expire_date = None
+        repealed_by = None
+    # 失效日期早于成文日期，一定是抽错了（例如把正文里的历史日期当废止日）
+    if expire_date and issue_date and expire_date < issue_date:
+        expire_date = None
 
     return {
         "status": status,

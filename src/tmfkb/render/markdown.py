@@ -524,9 +524,17 @@ def _render_attachments(record: dict[str, Any], rel_path: str) -> list[str]:
         suffix = f"（{ext}）" if ext else ""
         detail = item.get("extract") or {}
         if item.get("md_path"):
-            note = "已提取" if detail.get("extracted") else "未提取"
+            kind = detail.get("kind")
+            if detail.get("extracted"):
+                note = "已提取"
+            elif kind in ("archive", "binary"):
+                note = "原件已保存（未解析）"
+            else:
+                note = "未提取"
             if detail.get("catalog_entries"):
                 note += f"，解析出 {detail['catalog_entries']} 条废止清单"
+            if item.get("csv_paths"):
+                note += f"，CSV {len(item['csv_paths'])} 份"
             link = _relative_link(rel_path, item["md_path"])
             lines.append(
                 f"- [{name}]({link}){suffix} · {note} · [原件]({item.get('url', '')})"
@@ -594,6 +602,7 @@ def _front_matter(
                 "extracted": (item.get("extract") or {}).get("extracted"),
                 "method": (item.get("extract") or {}).get("method"),
                 "catalog_entries": (item.get("extract") or {}).get("catalog_entries"),
+                "csv_paths": list(item.get("csv_paths") or []),
             }
             for item in record.get("attachments") or []
         ],

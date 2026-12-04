@@ -315,6 +315,9 @@ def _check_attachment_files(
                     f"{doc_key}：附件 {rel_path} 的 parent_id 是 "
                     f"{_short(meta.get('parent_id'))}"
                 )
+            for csv_path in meta.get("csv_paths") or []:
+                if not (config.paths.kb_dir / csv_path).is_file():
+                    diag.note(f"{doc_key}：附件 CSV 不存在 {csv_path}")
 
 
 def _check_links(

@@ -17,6 +17,7 @@ tables: 1
 rows: 17
 catalog_entries: 0
 catalog_resolved: 0
+csv_paths: []
 warnings: []
 md_path: 附件/国家外汇管理局/6837-01-QFII、RQFII、QDII数据报送指引.md
 ---

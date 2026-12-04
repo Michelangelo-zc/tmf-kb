@@ -100,7 +100,7 @@ changes:
 | `summary` | str? | 抽取式摘要：正文前几句（去掉了主送机关） |
 | `article_count` | int | 切出的条文数；0 表示这篇没有「第 N 条」结构 |
 | `body_chars` | int | 正文字数 |
-| `attachments` | list[dict] | 附件：`{name, url, ext, md_path, extracted, method, catalog_entries}` |
+| `attachments` | list[dict] | 附件：`{name, url, ext, md_path, csv_paths, extracted, method, catalog_entries}` |
 | `warnings` | list[str] | 抽取提示，如「未找到文号」「正文过短」 |
 | `quality` | float | 质量分 0~1（元数据 45% + 正文 35% + 标题一致性 20%） |
 | `review` | bool | 质量分低于 0.7 时为 true，进人工复核队列 |
@@ -139,6 +139,7 @@ cited_by:
 ## 5.1 附件与废止清单
 
 `attachments[].md_path` 指向 `knowledge-base/附件/` 下提取后的 Markdown；
+`attachments[].csv_paths` 是 xls/xlsx 导出的 CSV（同样相对 `knowledge-base/`）；
 `extracted=false` 表示没提取到可读内容（扫描件、压缩包、缺转换器），
 正文里会明确写「需人工查阅」。
 
@@ -163,6 +164,19 @@ cited_by:
 `evidence` 写明「《公告》附件《目录》第 N 行」，可一直追溯到附件原文。
 `status_basis` 仍是「依据废止文件推定」——附件清单不改变推定性质，
 只是把证据链补完整。
+
+## 5.2 索引里的相对路径
+
+`knowledge-base/索引/*.csv` 里的路径统一给两种：
+
+| 列 | 含义 |
+| --- | --- |
+| `md_path` | 相对 **knowledge-base/** 的路径，如 `国家税务总局/规范性文件/a.md` |
+| `md_link` | 相对 **索引目录** 的路径，如 `../国家税务总局/规范性文件/a.md` |
+
+Agent 打开 `索引/全部文件.csv` 时，按 CSV 所在目录解析 `md_link` 就能直接找到文件；
+`md_path` 留给需要以知识库根为基准的脚本。附件索引另有 `csv_links`，废止清单/条文引用
+另有 `from_md_link`、`target_md_link`。
 
 ## 6. 结构版本与扩展
 

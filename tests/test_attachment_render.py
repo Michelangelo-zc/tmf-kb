@@ -100,3 +100,36 @@ def test_render_unreadable_attachment_says_so():
     )
     assert "未提取到可读内容" in text
     assert "需 OCR" in text
+
+
+def test_xls_tables_are_exported_to_csv(tmp_path):
+    from tmfkb.attachments.render import write_csv_files
+
+    extracted = Extracted(
+        kind="table",
+        method="xls",
+        tables=(
+            Table(rows=(("序号", "标题"), ("1", "某通知")), name="Sheet1"),
+            Table(rows=(("序号", "标题"), ("2", "另一通知")), name="Sheet2"),
+        ),
+    )
+    paths = write_csv_files(tmp_path, "附件/国家税务总局/a.md", extracted)
+    assert paths == ["附件/国家税务总局/a-01.csv", "附件/国家税务总局/a-02.csv"]
+    text = (tmp_path / paths[1]).read_text(encoding="utf-8-sig")
+    assert "另一通知" in text
+
+
+def test_attachment_md_links_csv(tmp_path):
+    item = _item()
+    item["csv_paths"] = ["附件/国家税务总局/c5194714-01-全文废止的税收规范性文件目录.csv"]
+    text = render_attachment_md(
+        _record(),
+        item,
+        index=1,
+        rel_path=item["md_path"],
+        parent_rel_path="",
+        extracted=None,
+        paths={},
+    )
+    assert "## CSV 数据" in text
+    assert "c5194714-01-全文废止的税收规范性文件目录.csv" in text

@@ -117,9 +117,12 @@ def build_parser() -> argparse.ArgumentParser:
     attachments.add_argument(
         "--set",
         dest="scope",
-        choices=("p0", "all"),
+        choices=("p0", "p1", "p2", "p3", "all"),
         default="p0",
-        help="p0 = 废止/失效/目录/清单类文档（默认）；all = 所有带附件的文档",
+        help=(
+            "p0 废止/失效/目录/清单（默认）；p1 申报表/税率表/计算公式；"
+            "p2 指引/规程/办法等全文；p3 压缩包/wps 只存原件；all 全部"
+        ),
     )
     attachments.add_argument("--limit", type=int, default=None, metavar="N", help="最多处理多少篇文档")
     attachments.add_argument("--refresh", action="store_true", help="忽略缓存，重新下载并解析")
@@ -168,6 +171,9 @@ def build_parser() -> argparse.ArgumentParser:
         description="每周跑一次。默认只抓新文件并刷新近 180 天的详情页。",
     )
     update.add_argument("--source", metavar="KEY", default=None, help="只更新某个数据源")
+    update.add_argument(
+        "--pages", type=int, default=None, metavar="N", help="只扫前 N 页列表（调试/快速预演用）"
+    )
     update.add_argument("--full", action="store_true", help="全量刷新：所有详情页都重抓（约 3 小时）")
     update.add_argument(
         "--dry-run",
@@ -300,6 +306,7 @@ def _cmd_update(args: argparse.Namespace) -> int:
         sources=[args.source] if args.source else None,
         full=args.full,
         dry_run=args.dry_run,
+        pages=args.pages,
     )
     return 1 if stats.failed else 0
 
